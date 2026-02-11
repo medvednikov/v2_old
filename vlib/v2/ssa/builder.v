@@ -1528,7 +1528,7 @@ fn (mut b Builder) call_str_helper_if_exists(name string, val ValueID, string_pt
 		param_val := b.mod.funcs[fn_idx].params[0]
 		if param_val > 0 && param_val < b.mod.values.len {
 			param_typ := b.mod.values[param_val].typ
-			arg_val = b.coerce_value_to_type(val, param_typ)
+			arg_val = b.coerce_merge_value_to_type(val, param_typ)
 		}
 	}
 	ret_typ := b.mod.funcs[fn_idx].typ
@@ -2213,6 +2213,21 @@ fn (mut b Builder) adjust_call_args_for_fn(name string, mut args []ValueID) {
 		}
 		arg_typ := b.mod.values[arg_val].typ
 		param_info := b.mod.type_store.types[param_typ]
+		// array__eq is lowered as a helper call; ensure by-value array args are
+		// passed as pointers to stable storage that the helper expects.
+		if name == 'array__eq' && param_info.kind == .ptr_t {
+			if arg_typ == param_info.elem_type {
+				args[i] = b.box_call_arg_as_ptr(arg_val)
+				continue
+			}
+			if arg_typ > 0 && arg_typ < b.mod.type_store.types.len {
+				arg_info := b.mod.type_store.types[arg_typ]
+				if arg_info.kind == .ptr_t && arg_info.elem_type == param_typ {
+					args[i] = b.mod.add_instr(.load, b.cur_block, param_typ, [arg_val])
+					continue
+				}
+			}
+		}
 		// V print helpers accept string, but front-end calls can pass scalars.
 		// Insert explicit `*__str` conversions so non-C backends get valid IR.
 		if b.is_string_ptr_type_id(param_typ) && !b.is_string_ptr_type_id(arg_typ) {
