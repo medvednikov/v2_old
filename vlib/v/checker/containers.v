@@ -59,11 +59,7 @@ fn (mut c Checker) array_init(mut node ast.ArrayInit) ast.Type {
 						}
 					}
 				}
-				ast.Alias {
-					if elem_sym.name == 'byte' {
-						c.error('byte is deprecated, use u8 instead', node.elem_type_pos)
-					}
-				}
+				ast.Alias {}
 				ast.Map {
 					c.markused_array_method(!c.is_builtin_mod, 'map')
 				}

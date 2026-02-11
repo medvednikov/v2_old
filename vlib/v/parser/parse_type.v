@@ -795,6 +795,10 @@ fn (mut p Parser) parse_any_type(language ast.Language, is_ptr bool, check_dot b
 					'any' {
 						ret = ast.any_type
 					}
+					'byte' {
+						p.error('`byte` type has been removed, use `u8` instead')
+						return 0
+					}
 					else {
 						p.next()
 						if name.len == 1 && name[0].is_capital() {

@@ -6177,7 +6177,7 @@ fn (mut t Transformer) apply_smartcast_direct_ctx(original_expr ast.Expr, ctx Sm
 
 	// For primitives, cast from pointer space back to value type
 	if variant_simple in ['int', 'i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64', 'f32', 'f64',
-		'bool', 'rune', 'byte', 'usize', 'isize'] {
+		'bool', 'rune', 'usize', 'isize'] {
 		// Create: ((variant)(intptr_t)variant_access)
 		return ast.ParenExpr{
 			expr: ast.CastExpr{
@@ -6612,7 +6612,7 @@ fn (mut t Transformer) transform_array_init_expr(expr ast.ArrayInitExpr) ast.Exp
 				cast_type := first.lhs.name
 				// Check if this is a primitive type cast
 				if cast_type in ['u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'u64', 'i64', 'f32', 'f64',
-					'int', 'bool', 'byte', 'rune', 'voidptr', 'charptr', 'byteptr', 'usize', 'isize',
+					'int', 'bool', 'rune', 'voidptr', 'charptr', 'byteptr', 'usize', 'isize',
 					'string'] {
 					elem_type_name = cast_type
 					ast.Expr(ast.Ident{
@@ -8862,7 +8862,7 @@ fn (t &Transformer) build_sumtype_init(transformed_value ast.Expr, variant_name 
 	// For primitives: (void*)(intptr_t)value - stores value in pointer space
 	// For structs/strings: (void*)&value - stores pointer to value
 	mut is_primitive_variant := variant_name in ['int', 'i8', 'i16', 'i32', 'i64', 'u8', 'u16',
-		'u32', 'u64', 'f32', 'f64', 'bool', 'rune', 'byte', 'usize', 'isize']
+		'u32', 'u64', 'f32', 'f64', 'bool', 'rune', 'usize', 'isize']
 	if !is_primitive_variant {
 		// Check if variant type is a true primitive in the sum declaration.
 		// Alias-like markers (e.g. String/Void in `types.Type`) are *not* encoded as pointer-sized
@@ -10699,7 +10699,7 @@ fn (t &Transformer) get_module_scope(module_name string) ?&types.Scope {
 fn (t &Transformer) is_cast_type_name(name string) bool {
 	// Built-in primitive types
 	if name in ['int', 'i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64', 'f32', 'f64', 'bool',
-		'byte', 'char', 'rune', 'usize', 'isize', 'string', 'byteptr', 'charptr', 'voidptr'] {
+		'char', 'rune', 'usize', 'isize', 'string', 'byteptr', 'charptr', 'voidptr'] {
 		return true
 	}
 	// Type names start with uppercase in V

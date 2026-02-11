@@ -613,7 +613,7 @@ fn (mut g Gen) gen_sumtype_enc_dec(utyp ast.Type, sym ast.TypeSymbol, mut enc st
 				}
 
 				if var_t in ['i8', 'i16', 'i32', 'i64', ast.int_type_name, 'int', 'u8', 'u16',
-					'u32', 'u64', 'byte', 'rune', 'f64', 'f32'] {
+					'u32', 'u64', 'rune', 'f64', 'f32'] {
 					if number_is_met {
 						var_num := var_t.replace('__', '.')
 						last_num := last_number_type.replace('__', '.')
@@ -1048,7 +1048,7 @@ fn js_dec_name(typ string) string {
 
 fn is_js_prim(typ string) bool {
 	return typ in [ast.int_type_name, 'int', 'rune', 'string', 'bool', 'f32', 'f64', 'i8', 'i16',
-		'i32', 'i64', 'u8', 'u16', 'u32', 'u64', 'byte']
+		'i32', 'i64', 'u8', 'u16', 'u32', 'u64']
 }
 
 fn (mut g Gen) decode_array(utyp ast.Type, value_type ast.Type, fixed_array_size int, ret_styp string) string {

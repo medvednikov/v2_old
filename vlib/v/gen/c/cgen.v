@@ -1906,7 +1906,7 @@ static inline void __${sym.cname}_pushval(${sym.cname} ch, ${push_arg} val) {
 		}
 	}
 	for sym in g.table.type_symbols {
-		if sym.kind == .alias && !sym.is_builtin && sym.name !in ['byte', 'i32'] {
+		if sym.kind == .alias && !sym.is_builtin && sym.name != 'i32' {
 			if g.pref.skip_unused && sym.idx !in g.table.used_features.used_syms {
 				continue
 			}
@@ -1985,10 +1985,6 @@ pub fn (mut g Gen) write_alias_typesymbol_declaration(sym ast.TypeSymbol) {
 				}
 			}
 		}
-	}
-	if parent_styp == 'byte' && sym.cname == 'u8' {
-		// TODO: remove this check; it is here just to fix V rebuilding in -cstrict mode with clang-12
-		return
 	}
 	if sym.name.starts_with('C.') {
 		// `pub type C.HINSTANCE = voidptr` means that `HINSTANCE` should be treated as a voidptr by V.

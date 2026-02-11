@@ -1520,6 +1520,9 @@ fn (mut p Parser) name_expr() ast.Expr {
 			}
 		}
 	}
+	if p.tok.lit == 'byte' {
+		p.error_with_pos('`byte` type has been removed, use `u8` instead', p.tok.pos())
+	}
 	language := match p.tok.lit {
 		'C' { ast.Language.c }
 		'JS' { ast.Language.js }

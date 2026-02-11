@@ -2541,7 +2541,7 @@ fn (mut b Builder) ast_type_to_ssa(typ ast.Expr) TypeID {
 				'i64' {
 					return b.mod.type_store.get_int(64)
 				}
-				'u8', 'byte' {
+				'u8' {
 					return b.mod.type_store.get_int(8)
 				}
 				'u16' {
@@ -7332,8 +7332,7 @@ fn (mut b Builder) expr_call(node ast.CallExpr) ValueID {
 		if node.args.len == 1 {
 			cast_name := name
 			if cast_name in ['int', 'i64', 'i32', 'i16', 'i8', 'u64', 'u32', 'u16', 'u8', 'f32',
-				'f64', 'voidptr', 'charptr', 'byteptr', 'usize', 'isize', 'rune', 'bool', 'char',
-				'byte'] {
+				'f64', 'voidptr', 'charptr', 'byteptr', 'usize', 'isize', 'rune', 'bool', 'char'] {
 				return b.expr(node.args[0])
 			}
 			if map_has_key_bool(b.interface_names, cast_name) {
@@ -7991,7 +7990,7 @@ fn (mut b Builder) expr_call_or_cast(node ast.CallOrCastExpr) ValueID {
 			return b.expr(node.expr)
 		}
 		if cast_name in ['int', 'i64', 'i32', 'i16', 'i8', 'u64', 'u32', 'u16', 'u8', 'f32', 'f64',
-			'voidptr', 'charptr', 'byteptr', 'usize', 'isize', 'rune', 'bool', 'char', 'byte'] {
+			'voidptr', 'charptr', 'byteptr', 'usize', 'isize', 'rune', 'bool', 'char'] {
 			// Type cast: just evaluate the expression (enums are already ints in SSA)
 			return b.expr(node.expr)
 		}
@@ -9021,7 +9020,7 @@ fn (b &Builder) type_size_from_ssa_type(type_id TypeID) int {
 fn (mut b Builder) type_size_from_ast(typ ast.Expr) int {
 	if typ is ast.Ident {
 		match typ.name {
-			'i8', 'u8', 'byte', 'bool' {
+			'i8', 'u8', 'bool' {
 				return 1
 			}
 			'i16', 'u16' {

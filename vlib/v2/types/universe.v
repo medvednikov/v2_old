@@ -37,11 +37,6 @@ const u8_ = Primitive{
 	props: .integer | .unsigned
 	size:  8
 }
-// byte_ = Primitive{props: .integer | .unsigned, size: 8}
-const byte_ = Alias{
-	name:      'byte'
-	base_type: u8_
-}
 const u16_ = Primitive{
 	props: .integer | .unsigned
 	size:  16
@@ -77,7 +72,7 @@ const none_ = None(0)
 const byteptr_ = Alias{
 	name:      'byteptr'
 	base_type: Pointer{
-		base_type: Type(byte_)
+		base_type: Type(u8_)
 	}
 }
 const charptr_ = Alias{
@@ -113,7 +108,6 @@ pub fn init_universe() &Scope {
 	universe_.insert('int', Type(int_))
 	universe_.insert('i64', Type(i64_))
 	universe_.insert('u8', Type(u8_))
-	universe_.insert('byte', Type(byte_))
 	universe_.insert('u16', Type(u16_))
 	universe_.insert('u32', Type(u32_))
 	universe_.insert('u64', Type(u64_))

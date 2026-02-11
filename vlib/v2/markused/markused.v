@@ -9,7 +9,6 @@ import v2.types
 
 const builtin_cast_type_names = [
 	'bool',
-	'byte',
 	'byteptr',
 	'char',
 	'charptr',

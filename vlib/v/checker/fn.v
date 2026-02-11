@@ -208,9 +208,6 @@ fn (mut c Checker) fn_decl(mut node ast.FnDecl) {
 				c.table.find_or_register_array_fixed(parent_sym.info.elem_type, parent_sym.info.size,
 					parent_sym.info.size_expr, true)
 			}
-			if return_sym.name == 'byte' {
-				c.error('byte is deprecated, use u8 instead', node.return_type_pos)
-			}
 		}
 		if return_sym.info is ast.ArrayFixed && c.array_fixed_has_unresolved_size(return_sym.info) {
 			c.unresolved_fixed_sizes << node
@@ -413,9 +410,6 @@ fn (mut c Checker) fn_decl(mut node ast.FnDecl) {
 			// Check if parameter name is already registered as imported module symbol
 			if c.check_import_sym_conflict(param.name) {
 				c.error('duplicate of an import symbol `${param.name}`', param.pos)
-			}
-			if arg_typ_sym.kind == .alias && arg_typ_sym.name == 'byte' {
-				c.error('byte is deprecated, use u8 instead', param.type_pos)
 			}
 		}
 		if !node.is_method {

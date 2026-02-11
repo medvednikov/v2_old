@@ -229,6 +229,10 @@ fn (mut p Parser) ident_or_named_type() ast.Expr {
 			elem_type: if p.tok != .semicolon { p.try_type() } else { ast.empty_expr }
 		})
 	}
+	// `byte` has been removed, hint to use `u8`
+	if p.lit == 'byte' {
+		p.error('`byte` type has been removed, use `u8` instead')
+	}
 	// `ident` | `selector` - ident or type name
 	return p.ident_or_selector_expr()
 }

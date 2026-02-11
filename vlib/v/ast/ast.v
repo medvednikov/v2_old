@@ -11,7 +11,7 @@ import v.pref
 import sync.stdatomic
 
 // V type names that cannot be used as global var name
-pub const global_reserved_type_names = ['byte', 'bool', 'char', 'i8', 'i16', 'i32', 'int', 'i64',
+pub const global_reserved_type_names = ['bool', 'char', 'i8', 'i16', 'i32', 'int', 'i64',
 	'u8', 'u16', 'u32', 'u64', 'f32', 'f64', 'map', 'string', 'rune', 'usize', 'isize', 'voidptr',
 	'thread', 'array']
 
