@@ -5484,6 +5484,7 @@ fn (mut b Builder) stmt(node ast.Stmt) {
 			}
 		}
 		ast.ReturnStmt {
+			eprintln('DBG ReturnStmt in ${b.cur_fn_name}: exprs.len=${node.exprs.len}')
 			// In V/Go semantics: evaluate return value FIRST, then run defer
 			// 1. Evaluate return expression (if any)
 			mut ret_val := ValueID(0)
@@ -5538,6 +5539,10 @@ fn (mut b Builder) stmt(node ast.Stmt) {
 					&& node.exprs.len == 1 {
 					expr0 := node.exprs[0]
 					if b.is_option_like_type_id(declared_ret_type) {
+						if b.cur_fn_name.contains('stat') {
+							ret_val_t := if ret_val > 0 && ret_val < b.mod.values.len { b.mod.values[ret_val].typ } else { TypeID(0) }
+							eprintln('DBG return: fn=${b.cur_fn_name} declared_ret=${declared_ret_type} ret_val_type=${ret_val_t} matches=${ret_val_t == declared_ret_type}')
+						}
 						mut is_none_ret := false
 						match expr0 {
 							ast.Keyword {
@@ -5601,6 +5606,11 @@ fn (mut b Builder) stmt(node ast.Stmt) {
 								&& ret_val_type == err_field_type {
 								is_error_ret = true
 							} else if ret_val_type > 0 && data_field_type > 0 && !fits_data_payload {
+								if b.cur_fn_name.contains('stat') {
+									data_name := b.struct_name_from_type_id(data_field_type) or { 'none' }
+									ret_name := b.struct_name_from_type_id(ret_val_type) or { 'none' }
+									eprintln('DBG is_error_ret=true fn=${b.cur_fn_name} ret_val_type=${ret_val_type} data_field_type=${data_field_type} data_name=${data_name} ret_name=${ret_name} fits_data_payload=${fits_data_payload}')
+								}
 								// In `!T` returns, values that do not match payload `T`
 								// are treated as error payloads (e.g. `return Eof{}`).
 								is_error_ret = true
@@ -5807,15 +5817,22 @@ fn (mut b Builder) stmt(node ast.Stmt) {
 			}
 
 			// Register the struct type
+			is_c := node.language == .c
 			t := Type{
 				kind:        .struct_t
 				fields:      field_types
 				field_names: field_names
 				width:       0
+				is_c_struct: is_c
 			}
 			type_id := b.mod.type_store.register(t)
 			// Register struct name for type lookup.
 			b.register_struct_type_name(node.name, type_id)
+			// Track C interop structs so the C gen can emit typedef instead of
+			// a custom struct (which would have wrong memory layout for C calls).
+			if is_c {
+				b.mod.c_struct_names[type_id] = node.name
+			}
 		}
 		ast.GlobalDecl {
 			for field in node.fields {
@@ -8077,10 +8094,20 @@ fn (mut b Builder) expr_call(node ast.CallExpr) ValueID {
 			if map_has_key_bool(b.interface_names, cast_name) {
 				return b.expr_interface_box(cast_name, node.args[0])
 			}
-			if map_has_key_string(b.type_alias_bases, cast_name)
-				|| b.get_struct_type_id(cast_name) != none
-				|| map_has_key_bool(b.enum_names, cast_name) {
-				return b.expr(node.args[0])
+			// Check if this name actually resolves to a function in the current module
+			// (e.g. `stat(path)` in module `os` where `stat` is both a C struct and a V function).
+			mut is_intra_module_fn := false
+			if !cast_name.contains('__') && b.cur_module != 'main' && b.cur_module != 'builtin' {
+				prefixed := b.cur_module + '__' + cast_name
+				is_intra_module_fn = map_has_key_type_id(b.func_ret_types, prefixed)
+					|| b.find_function(prefixed) >= 0
+			}
+			if !is_intra_module_fn {
+				if map_has_key_string(b.type_alias_bases, cast_name)
+					|| b.get_struct_type_id(cast_name) != none
+					|| map_has_key_bool(b.enum_names, cast_name) {
+					return b.expr(node.args[0])
+				}
 			}
 			if b.find_function(cast_name) < 0 && !map_has_key_type_id(b.func_ret_types, cast_name) {
 				if node.args[0] is ast.UnsafeExpr || node.args[0] is ast.PrefixExpr
@@ -8090,9 +8117,10 @@ fn (mut b Builder) expr_call(node ast.CallExpr) ValueID {
 			}
 		}
 		// Resolve intra-module calls: if name has no module prefix
-		// and we're in a non-main/non-builtin module, try with module prefix
-		if !name.contains('__') && b.cur_module != 'main' && b.cur_module != 'builtin'
-			&& !b.is_known_c_symbol_name(name) {
+		// and we're in a non-main/non-builtin module, try with module prefix.
+		// Always try module-prefixed name first, even for C symbol names
+		// (e.g. `stat` in module `os` should resolve to `os__stat`, not C `stat`).
+		if !name.contains('__') && b.cur_module != 'main' && b.cur_module != 'builtin' {
 			prefixed := b.cur_module + '__' + name
 			if map_has_key_type_id(b.func_ret_types, prefixed) {
 				name = prefixed
@@ -8890,10 +8918,21 @@ fn (mut b Builder) expr_call_or_cast(node ast.CallOrCastExpr) ValueID {
 			}
 		}
 		// Check if this is a type alias cast: Builder([]u8{...})
-		if map_has_key_string(b.type_alias_bases, cast_name)
-			|| b.get_struct_type_id(cast_name) != none {
-			// Type cast to a struct/alias type - just evaluate the expression
-			return b.expr(node.expr)
+		// But first, skip the cast interpretation when the name actually resolves
+		// to a function in the current module (e.g. `stat(path)` in module `os`
+		// where `stat` is both a C struct type and a V function).
+		mut is_intra_module_fn_call := false
+		if !cast_name.contains('__') && b.cur_module != 'main' && b.cur_module != 'builtin' {
+			prefixed := b.cur_module + '__' + cast_name
+			is_intra_module_fn_call = map_has_key_type_id(b.func_ret_types, prefixed)
+				|| b.find_function(prefixed) >= 0
+		}
+		if !is_intra_module_fn_call {
+			if map_has_key_string(b.type_alias_bases, cast_name)
+				|| b.get_struct_type_id(cast_name) != none {
+				// Type cast to a struct/alias type - just evaluate the expression
+				return b.expr(node.expr)
+			}
 		}
 		// Check if this is an enum cast: StrIntpType(1)
 		if map_has_key_bool(b.enum_names, cast_name) {
@@ -8933,9 +8972,10 @@ fn (mut b Builder) expr_call_or_cast(node ast.CallOrCastExpr) ValueID {
 				}
 			}
 		}
-		// Resolve intra-module calls
-		if !name.contains('__') && b.cur_module != 'main' && b.cur_module != 'builtin'
-			&& !b.is_known_c_symbol_name(name) {
+		// Resolve intra-module calls.
+		// Always try module-prefixed name first, even for C symbol names
+		// (e.g. `stat` in module `os` should resolve to `os__stat`, not C `stat`).
+		if !name.contains('__') && b.cur_module != 'main' && b.cur_module != 'builtin' {
 			prefixed := b.cur_module + '__' + name
 			if map_has_key_type_id(b.func_ret_types, prefixed) {
 				name = prefixed

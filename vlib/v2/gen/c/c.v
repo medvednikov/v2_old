@@ -60,13 +60,22 @@ pub fn (mut g Gen) gen() string {
 	g.sb.writeln('#include <sys/types.h>')
 	g.sb.writeln('#include <sys/stat.h>')
 	g.sb.writeln('#include <sys/wait.h>')
+	g.sb.writeln('#include <sys/time.h>')
+	g.sb.writeln('#include <sys/statvfs.h>')
+	g.sb.writeln('#include <sys/ioctl.h>')
+	g.sb.writeln('#include <sys/utsname.h>')
+	g.sb.writeln('#include <utime.h>')
 	g.sb.writeln('#include <math.h>')
+	g.sb.writeln('#include <termios.h>')
+	g.sb.writeln('#include <signal.h>')
 	g.sb.writeln('#ifndef _WIN32')
 	g.sb.writeln('#include <pthread.h>')
 	g.sb.writeln('#endif')
 	g.sb.writeln('#ifdef __APPLE__')
 	g.sb.writeln('#include <mach/mach_time.h>')
 	g.sb.writeln('#include <libproc.h>')
+	g.sb.writeln('#include <execinfo.h>')
+	g.sb.writeln('#include <sys/ptrace.h>')
 	g.sb.writeln('#endif')
 	g.sb.writeln('')
 	g.init_global_names()
@@ -146,6 +155,12 @@ fn (mut g Gen) gen_struct_decls() {
 		if t.kind == .struct_t {
 			// Skip builtin string type (already defined)
 			if g.is_string_type(i) {
+				continue
+			}
+			// C interop structs: typedef to the real C struct instead of generating
+			// a custom layout (which would have wrong field offsets for C calls).
+			if c_name := g.mod.c_struct_names[i] {
+				g.sb.writeln('typedef struct ${c_name} Struct_${i};')
 				continue
 			}
 			struct_ids << i
@@ -2531,6 +2546,10 @@ fn (g Gen) struct_field_name(t ssa.Type, idx int) string {
 		t.field_names[field_idx]
 	} else {
 		'field_${idx}'
+	}
+	// C interop structs: use raw field names to match the real C struct layout.
+	if t.is_c_struct {
+		return sanitize_c_ident(raw, 'field')
 	}
 	if t.kind == .struct_t && t.field_names.len == 3 && t.field_names[0] == 'str'
 		&& t.field_names[1] == 'len' && t.field_names[2] == 'is_lit' {
