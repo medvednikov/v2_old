@@ -332,7 +332,7 @@ fn test_seek() {
 	f.write_raw(another_permission)!
 	f.close()
 
-	// println('> ${sizeof(Point)} ${sizeof(byte)} ${sizeof(Color)} ${sizeof(Permissions)}')
+	// println('> ${sizeof(Point)} ${sizeof(u8)} ${sizeof(Color)} ${sizeof(Permissions)}')
 	f = os.open_file(tfile, 'r')!
 
 	f.seek(i64(sizeof(Point)), .start)!

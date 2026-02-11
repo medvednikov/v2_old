@@ -665,7 +665,7 @@ fn (mut g Gen) gen_str_for_array(info ast.Array, styp string, str_fn_name string
 	} else {
 		if !typ.has_flag(.option) && sym.kind == .array_fixed {
 			g.auto_str_funcs.writeln('\t\t${field_styp} it;')
-			g.auto_str_funcs.writeln('\t\tmemcpy(*(${field_styp}*)it, (byte*)builtin__array_get(a, i), sizeof(${field_styp}));')
+			g.auto_str_funcs.writeln('\t\tmemcpy(*(${field_styp}*)it, (u8*)builtin__array_get(a, i), sizeof(${field_styp}));')
 		} else {
 			g.auto_str_funcs.writeln('\t\t${field_styp} it = *(${field_styp}*)builtin__array_get(a, i);')
 		}

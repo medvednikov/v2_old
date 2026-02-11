@@ -147,7 +147,7 @@ const c_common_macros = '
 #endif
 // Use __offsetof_ptr instead of __offset_of, when you *do* have a valid pointer, to avoid UB:
 #ifndef __offsetof_ptr
-	#define __offsetof_ptr(ptr,PTYPE,FIELDNAME) ((size_t)((byte *)&((PTYPE *)ptr)->FIELDNAME - (byte *)ptr))
+	#define __offsetof_ptr(ptr,PTYPE,FIELDNAME) ((size_t)((u8 *)&((PTYPE *)ptr)->FIELDNAME - (u8 *)ptr))
 #endif
 // for __offset_of
 #ifndef __offsetof
@@ -442,7 +442,7 @@ typedef uint64_t u64;
 typedef uint32_t u32;
 typedef uint8_t u8;
 typedef uint16_t u16;
-typedef u8 byte;
+// typedef u8 byte; // deprecated
 typedef int32_t i32;
 typedef uint32_t rune;
 typedef size_t usize;

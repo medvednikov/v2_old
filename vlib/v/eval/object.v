@@ -24,7 +24,7 @@ type Object = Array
 pub fn (o Object) string() string {
 	match o {
 		u8 {
-			panic('error: byte should only be used for &byte')
+			panic('error: u8 should only be used for &u8')
 		}
 		bool {
 			return o.str()

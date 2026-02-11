@@ -165,12 +165,12 @@ fn is_not_digit(in_char u8) bool {
 
 /*
 @[inline]
-fn is_wordchar(in_char byte) bool {
+fn is_wordchar(in_char u8) bool {
 	return is_alnum(in_char) || in_char == `_`
 }
 
 @[inline]
-fn is_not_wordchar(in_char byte) bool {
+fn is_not_wordchar(in_char u8) bool {
 	return !is_alnum(in_char)
 }
 */

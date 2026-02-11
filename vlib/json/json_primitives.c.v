@@ -91,7 +91,7 @@ fn decode_i64(root &C.cJSON) i64 {
 	return i64(root.valuedouble) // i64 is double in C
 }
 
-// TODO: remove when `byte` is removed
+// `byte` has been removed, keeping for backward compat
 @[markused]
 fn decode_byte(root &C.cJSON) u8 {
 	return decode_u8(root)
@@ -199,7 +199,7 @@ fn encode_i64(val i64) &C.cJSON {
 	return C.cJSON_CreateNumber(val)
 }
 
-// TODO: remove when `byte` is removed
+// `byte` has been removed, keeping for backward compat
 @[markused]
 fn encode_byte(root u8) &C.cJSON {
 	return encode_u8(root)

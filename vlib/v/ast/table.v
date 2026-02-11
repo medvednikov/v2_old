@@ -1478,8 +1478,8 @@ pub fn (t &Table) value_type(typ Type) Type {
 		return u8_type
 	}
 	if typ.is_ptr() {
-		// byte* => byte
-		// bytes[0] is a byte, not byte*
+		// u8* => u8
+		// bytes[0] is a u8, not u8*
 		return typ.deref()
 	}
 	return void_type

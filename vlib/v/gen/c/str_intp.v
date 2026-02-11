@@ -281,7 +281,7 @@ fn (mut g Gen) str_val(node ast.StringInterLiteral, i int, fmts []u8) {
 		if typ.is_signed() && fmt in [`x`, `X`, `o`] {
 			// convert to unsigned first befors C's integer propagation strikes
 			if typ == ast.i8_type {
-				g.write('(byte)(')
+				g.write('(u8)(')
 			} else if typ == ast.i16_type {
 				g.write('(u16)(')
 			} else if typ == ast.i32_type {

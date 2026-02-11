@@ -89,7 +89,7 @@ ${dec_fn_dec} {
 		if (error_ptr != NULL) {
 			const ${ast.int_type_name} error_pos = (${ast.int_type_name})cJSON_GetErrorPos();
 			${ast.int_type_name} maxcontext_chars = 30;
-			byte *buf = builtin__vcalloc_noscan(maxcontext_chars + 10);
+			u8 *buf = builtin__vcalloc_noscan(maxcontext_chars + 10);
 			if (error_pos > 0) {
 				${ast.int_type_name} backlines = 1;
 				${ast.int_type_name} backchars = error_pos < maxcontext_chars-7 ? (${ast.int_type_name})error_pos : maxcontext_chars-7 ;

@@ -33,7 +33,7 @@ fn (mut g Gen) index_expr(node ast.IndexExpr) {
 				if !node.is_option {
 					g.or_block(tmp_opt, node.or_expr, ast.u8_type)
 				}
-				g.write('\n${cur_line}*(byte*)&${tmp_opt}.data')
+				g.write('\n${cur_line}*(u8*)&${tmp_opt}.data')
 			} else {
 				is_direct_array_access := g.is_direct_array_access || node.is_direct
 				if is_direct_array_access {

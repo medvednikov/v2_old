@@ -292,7 +292,7 @@ fn (mut g Gen) for_in_stmt(node_ ast.ForInStmt) {
 				&& !node.val_is_mut {
 				right := '((${styp}*)${cond_var}${op_field}data)[${i}]'
 				g.writeln('\t${styp} ${c_name(node.val_var)};')
-				g.writeln('\tmemcpy(*(${styp}*)${c_name(node.val_var)}, (byte*)${right}, sizeof(${styp}));')
+				g.writeln('\tmemcpy(*(${styp}*)${c_name(node.val_var)}, (u8*)${right}, sizeof(${styp}));')
 			} else {
 				needs_memcpy := !node.val_type.is_ptr() && !node.val_type.has_flag(.option)
 					&& g.table.final_sym(node.val_type).kind == .array_fixed
@@ -363,7 +363,7 @@ fn (mut g Gen) for_in_stmt(node_ ast.ForInStmt) {
 			} else if is_fixed_array {
 				styp := g.styp(node.val_type)
 				g.writeln('\t${styp} ${c_name(node.val_var)};')
-				g.writeln('\tmemcpy(*(${styp}*)${c_name(node.val_var)}, (byte*)${cond_var}[${idx}], sizeof(${styp}));')
+				g.writeln('\tmemcpy(*(${styp}*)${c_name(node.val_var)}, (u8*)${cond_var}[${idx}], sizeof(${styp}));')
 			} else {
 				styp := g.styp(node.val_type)
 				g.write('\t${styp} ${c_name(node.val_var)}')
@@ -441,7 +441,7 @@ fn (mut g Gen) for_in_stmt(node_ ast.ForInStmt) {
 			} else if val_sym.kind == .array_fixed && !node.val_is_mut {
 				val_styp := g.styp(node.val_type)
 				g.writeln('${val_styp} ${c_name(node.val_var)};')
-				g.writeln('memcpy(*(${val_styp}*)${c_name(node.val_var)}, (byte*)builtin__DenseArray_value(&${cond_var}${dot_or_ptr}key_values, ${idx}), sizeof(${val_styp}));')
+				g.writeln('memcpy(*(${val_styp}*)${c_name(node.val_var)}, (u8*)builtin__DenseArray_value(&${cond_var}${dot_or_ptr}key_values, ${idx}), sizeof(${val_styp}));')
 			} else {
 				val_styp := g.styp(node.val_type)
 				if node.val_is_mut || node.val_is_ref {

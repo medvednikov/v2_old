@@ -387,7 +387,7 @@ fn (mut g Gen) gen_array_equality_fn(left_type ast.Type) string {
 	fn_builder.writeln('\tfor (${ast.int_type_name} i = 0; i < ${left_len}; ++i) {')
 	// compare every pair of elements of the two arrays
 	if elem.sym.kind == .string {
-		fn_builder.writeln('\t\tif (!builtin__string__eq(*((${ptr_elem_styp}*)((byte*)${left_data}+(i*${left_elem}))), *((${ptr_elem_styp}*)((byte*)${right_data}+(i*${right_elem}))))) {')
+		fn_builder.writeln('\t\tif (!builtin__string__eq(*((${ptr_elem_styp}*)((u8*)${left_data}+(i*${left_elem}))), *((${ptr_elem_styp}*)((u8*)${right_data}+(i*${right_elem}))))) {')
 	} else if elem.sym.kind == .sum_type && !elem.typ.is_ptr() {
 		eq_fn := g.gen_sumtype_equality_fn(elem.typ)
 		fn_builder.writeln('\t\tif (!${eq_fn}_sumtype_eq(((${ptr_elem_styp}*)${left_data})[i], ((${ptr_elem_styp}*)${right_data})[i])) {')
@@ -414,14 +414,14 @@ fn (mut g Gen) gen_array_equality_fn(left_type ast.Type) string {
 			fn_builder.writeln('\t\tif (!${eq_fn}_alias_eq(((${ptr_elem_styp}*)${left_data})[i], ((${ptr_elem_styp}*)${right_data})[i])) {')
 		}
 	} else if elem.sym.kind == .function {
-		fn_builder.writeln('\t\tif (*((voidptr*)((byte*)${left_data}+(i*${left_elem}))) != *((voidptr*)((byte*)${right_data}+(i*${right_elem})))) {')
+		fn_builder.writeln('\t\tif (*((voidptr*)((u8*)${left_data}+(i*${left_elem}))) != *((voidptr*)((u8*)${right_data}+(i*${right_elem})))) {')
 	} else {
 		if elem.typ.has_flag(.option) {
 			fn_builder.writeln('\t\t${ptr_elem_styp}* left = ((${ptr_elem_styp}*)${left_data})+(i*${left_elem});')
 			fn_builder.writeln('\t\t${ptr_elem_styp}* right = ((${ptr_elem_styp}*)${right_data})+(i*${right_elem});')
 			fn_builder.writeln('\t\tif (!(left->state == 2 && left->state == right->state) && memcmp(left->data, right->data, sizeof(${g.base_type(elem.typ)}))) {')
 		} else {
-			fn_builder.writeln('\t\tif (*((${ptr_elem_styp}*)((byte*)${left_data}+(i*${left_elem}))) != *((${ptr_elem_styp}*)((byte*)${right_data}+(i*${right_elem})))) {')
+			fn_builder.writeln('\t\tif (*((${ptr_elem_styp}*)((u8*)${left_data}+(i*${left_elem}))) != *((${ptr_elem_styp}*)((u8*)${right_data}+(i*${right_elem})))) {')
 		}
 	}
 	fn_builder.writeln('\t\t\treturn false;')

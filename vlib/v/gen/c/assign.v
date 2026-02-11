@@ -965,9 +965,9 @@ fn (mut g Gen) assign_stmt(node_ ast.AssignStmt) {
 					final_ref_str := if is_fixed_array_var {
 						''
 					} else if val_type.is_ptr() {
-						'(byte*)'
+						'(u8*)'
 					} else {
-						'(byte*)&'
+						'(u8*)&'
 					}
 					if val_type.has_flag(.option) {
 						g.expr(left)

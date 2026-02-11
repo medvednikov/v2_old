@@ -1439,9 +1439,9 @@ fn (g &Gen) option_type_text(styp string, base string) string {
 		if base.starts_with('struct ') && !base.ends_with('*') { '${base}*' } else { base }
 	}
 	ret := 'struct ${styp} {
-	byte state;
+	u8 state;
 	IError err;
-	byte data[sizeof(${size}) > 1 ? sizeof(${size}) : 1];
+	u8 data[sizeof(${size}) > 1 ? sizeof(${size}) : 1];
 }'
 	return ret
 }
@@ -1462,7 +1462,7 @@ fn (g &Gen) result_type_text(styp string, base string) string {
 	ret := 'struct ${styp} {
 	bool is_error;
 	IError err;
-	byte data[sizeof(${size}) > 1 ? sizeof(${size}) : 1];
+	u8 data[sizeof(${size}) > 1 ? sizeof(${size}) : 1];
 }'
 	return ret
 }

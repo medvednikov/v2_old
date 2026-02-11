@@ -986,7 +986,7 @@ fn (mut g Gen) write_preamble() {
 	g.sb.writeln('typedef uint64_t u64;')
 	g.sb.writeln('typedef float f32;')
 	g.sb.writeln('typedef double f64;')
-	g.sb.writeln('typedef u8 byte;')
+	// g.sb.writeln('typedef u8 byte;') // deprecated
 	g.sb.writeln('typedef size_t usize;')
 	g.sb.writeln('typedef ptrdiff_t isize;')
 	g.sb.writeln('typedef u32 rune;')
