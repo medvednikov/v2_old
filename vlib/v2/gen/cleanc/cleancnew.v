@@ -213,8 +213,8 @@ fn unmangle_alias_component_to_c(name string) string {
 }
 
 fn map_key_type_candidates() []string {
-	return ['string', 'int', 'i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64', 'rune',
-		'char', 'bool', 'f32', 'f64', 'isize', 'usize', 'voidptr', 'byteptr', 'charptr']
+	return ['string', 'int', 'i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64', 'rune', 'char',
+		'bool', 'f32', 'f64', 'isize', 'usize', 'voidptr', 'byteptr', 'charptr']
 }
 
 fn (mut g Gen) infer_map_type_info_from_alias_name(map_name string) ?MapTypeInfo {
@@ -1806,8 +1806,7 @@ fn (mut g Gen) emit_runtime_aliases() {
 		elem := name['Array_'.len..]
 		if elem.len > 3 && elem.ends_with('ptr') {
 			base := elem[..elem.len - 3]
-			if base !in ['void', 'char'] && !elem.starts_with('Array_')
-				&& !elem.starts_with('Map_') {
+			if base !in ['void', 'char'] && !elem.starts_with('Array_') && !elem.starts_with('Map_') {
 				g.sb.writeln('typedef ${base}* ${elem};')
 			}
 		}
@@ -8783,8 +8782,8 @@ fn (mut g Gen) expr_type_to_c(e ast.Expr) string {
 	match e {
 		ast.Ident {
 			name := e.name
-			if name in ['int', 'i64', 'i32', 'i16', 'i8', 'u64', 'u32', 'u16', 'u8', 'rune',
-				'f32', 'f64', 'usize', 'isize'] {
+			if name in ['int', 'i64', 'i32', 'i16', 'i8', 'u64', 'u32', 'u16', 'u8', 'rune', 'f32',
+				'f64', 'usize', 'isize'] {
 				return name
 			}
 			if name == 'bool' {
