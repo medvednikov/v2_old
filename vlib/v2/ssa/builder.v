@@ -7146,6 +7146,14 @@ fn (mut b Builder) expr_selector(node ast.SelectorExpr) ValueID {
 
 	// Fallback for non-addressable selectors like `(call_expr).data` / `.len`.
 	// Materialize the base value and extract the field directly.
+	// Transformed sum-type payload access: `sum._data._Variant`.
+	// `_Variant` does not exist as a real field; it aliases the raw `_data`
+	// storage slot (mirroring the handling in `addr` for addressable bases).
+	if node.rhs.name.starts_with('_') && node.rhs.name.len > 1 {
+		if node.lhs is ast.SelectorExpr && node.lhs.rhs.name == '_data' {
+			return b.expr(node.lhs)
+		}
+	}
 	lhs_val := b.expr(node.lhs)
 	if lhs_val <= 0 || lhs_val >= b.mod.values.len {
 		return b.mod.add_value_node(.constant, b.mod.type_store.get_int(64), '0', 0)
