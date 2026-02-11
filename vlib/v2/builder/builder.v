@@ -49,6 +49,7 @@ pub fn new_builder(prefs &pref.Preferences) &Builder {
 
 pub fn (mut b Builder) build(files []string) {
 	b.user_files = files
+	eprintln('DBG build vroot=${b.pref.vroot} skip_builtin=${b.pref.skip_builtin} skip_imports=${b.pref.skip_imports} backend=${b.pref.backend} files=${files}')
 	mut sw := time.new_stopwatch()
 	$if parallel ? {
 		b.files = if b.pref.no_parallel {
@@ -223,8 +224,10 @@ fn (b &Builder) is_cmd_v2_self_build() bool {
 	if b.user_files.len != 1 {
 		return false
 	}
-	path := os.norm_path(b.user_files[0]).replace('\\', '/')
-	if os.file_name(path) == 'v2.v' {
+	// Avoid path normalization here: during bootstraps, some intermediate
+	// compilers can still have unstable path helpers.
+	path := b.user_files[0].replace('\\', '/')
+	if path == 'v2.v' || path.ends_with('/v2.v') {
 		return true
 	}
 	return path.ends_with('/cmd/v2/v2.v') || path.ends_with('cmd/v2/v2.v')

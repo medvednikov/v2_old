@@ -589,19 +589,117 @@ fn (t &Transformer) get_method_return_type(expr ast.Expr) ?types.Type {
 	}
 	if has_sel {
 		method_name := sel_expr.rhs.name
+		mut lookup_type_names := []string{}
 		// Get the receiver type from the checker's stored types
 		if receiver_type := t.resolve_expr_type(sel_expr.lhs) {
-			// Get the type name for method lookup
-			type_name := receiver_type.name()
-			// Strip pointer prefix if present
-			clean_name := if type_name.starts_with('&') {
-				type_name[1..]
-			} else {
-				type_name
+			t.append_method_lookup_type_name(mut lookup_type_names, receiver_type.name())
+			base_type := t.unwrap_alias_and_pointer_type(receiver_type)
+			t.append_method_lookup_type_name(mut lookup_type_names, base_type.name())
+		}
+		if sel_expr.lhs is ast.SelectorExpr {
+			selector_type_name := t.get_selector_type_name(sel_expr.lhs as ast.SelectorExpr)
+			if selector_type_name != '' {
+				t.append_method_lookup_type_name(mut lookup_type_names, selector_type_name)
 			}
-			// Look up the method using the environment's lookup_method
-			if fn_type := t.env.lookup_method(clean_name, method_name) {
-				return fn_type.get_return_type()
+		} else if sel_expr.lhs is ast.Ident {
+			var_type_name := t.get_var_type_name(sel_expr.lhs.name)
+			t.append_method_lookup_type_name(mut lookup_type_names, var_type_name)
+		}
+		if ret_type := t.lookup_method_return_type(lookup_type_names, method_name) {
+			return ret_type
+		}
+	}
+	return none
+}
+
+fn (t &Transformer) append_method_lookup_type_name(mut names []string, raw_name string) {
+	if raw_name == '' {
+		return
+	}
+	mut normalized := raw_name.replace('.', '__')
+	if normalized.starts_with('&') {
+		normalized = normalized[1..]
+	}
+	if normalized.ends_with('*') {
+		normalized = normalized[..normalized.len - 1]
+	}
+	if normalized == '' {
+		return
+	}
+	names << normalized
+	if normalized.contains('__') {
+		names << normalized.all_after_last('__')
+	}
+}
+
+fn (t &Transformer) method_key_matches_type_name(method_key string, type_name string) bool {
+	if method_key == '' || type_name == '' {
+		return false
+	}
+	if method_key == type_name {
+		return true
+	}
+	short_type := if type_name.contains('__') {
+		type_name.all_after_last('__')
+	} else {
+		type_name
+	}
+	short_key := if method_key.contains('__') {
+		method_key.all_after_last('__')
+	} else {
+		method_key
+	}
+	if short_key == short_type {
+		return true
+	}
+	if method_key.ends_with('__${short_type}') {
+		return true
+	}
+	if type_name.ends_with('__${short_key}') {
+		return true
+	}
+	return false
+}
+
+fn (t &Transformer) lookup_method_return_type(type_names []string, method_name string) ?types.Type {
+	if method_name == '' {
+		return none
+	}
+	mut seen := map[string]bool{}
+	for raw_name in type_names {
+		if raw_name == '' {
+			continue
+		}
+		if raw_name in seen {
+			continue
+		}
+		seen[raw_name] = true
+		if fn_type := t.env.lookup_method(raw_name, method_name) {
+			return fn_type.get_return_type()
+		}
+	}
+	lock t.env.methods {
+		method_keys := t.env.methods.keys()
+		for key in method_keys {
+			mut matches_receiver := false
+			for type_name in seen.keys() {
+				if t.method_key_matches_type_name(key, type_name) {
+					matches_receiver = true
+					break
+				}
+			}
+			if !matches_receiver {
+				continue
+			}
+			methods_for_type := t.env.methods[key] or { continue }
+			for method in methods_for_type {
+				if method.get_name() != method_name {
+					continue
+				}
+				method_typ := method.get_typ()
+				if method_typ is types.FnType {
+					return method_typ.get_return_type()
+				}
 			}
 		}
 	}
@@ -13600,8 +13698,8 @@ fn (t &Transformer) generate_array_method_fn(fn_name string, info ArrayMethodInf
 	})
 	cond_expr := t.generate_array_method_match_expr(info, idx_expr)
 	match_ret := if kind == .contains {
-		ast.Expr(ast.Ident{
-			name: 'true'
+		ast.Expr(ast.Keyword{
+			tok: .key_true
 		})
 	} else {
 		idx_expr
@@ -13620,8 +13718,8 @@ fn (t &Transformer) generate_array_method_fn(fn_name string, info ArrayMethodInf
 	mut body_stmts := []ast.Stmt{}
 	body_stmts << t.generate_array_method_loop_stmt(info, kind, loop_body)
 	fallback_ret := if kind == .contains {
-		ast.Expr(ast.Ident{
-			name: 'false'
+		ast.Expr(ast.Keyword{
+			tok: .key_false
 		})
 	} else {
 		ast.Expr(ast.BasicLiteral{

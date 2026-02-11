@@ -519,8 +519,9 @@ fn (mut g Gen) gen_instr(val_id int) {
 			known_raw_c_symbol := g.is_known_c_symbol(raw_c_name)
 			known_mangled_symbol := g.is_known_c_symbol(fn_name)
 			known_c_symbol := known_raw_c_symbol || known_mangled_symbol
+			has_exact_v_impl := g.function_index(fn_raw_name) != none
 			prefer_raw_c_symbol := known_raw_c_symbol
-				&& fn_raw_name in ['getenv', 'setenv', 'unsetenv']
+				&& (!has_exact_v_impl || fn_raw_name in ['getenv', 'setenv', 'unsetenv'])
 			mut expected_param_types := []ssa.TypeID{}
 			mut has_impl := false
 			mut callee_ret_typ_id := ssa.TypeID(0)
@@ -699,6 +700,17 @@ fn (mut g Gen) gen_instr(val_id int) {
 				}
 			} else if needs_result {
 				mut call_expr := '${emit_name}(${args_c})'
+				if emit_name in ['v__malloc', 'malloc_noscan'] && args_str.len == 1 && val.typ > 0
+					&& val.typ < g.mod.type_store.types.len {
+					ret_t := g.mod.type_store.types[val.typ]
+					if ret_t.kind == .ptr_t && ret_t.elem_type > 0
+						&& ret_t.elem_type < g.mod.type_store.types.len {
+						elem_t := g.mod.type_store.types[ret_t.elem_type]
+						if elem_t.kind == .struct_t {
+							call_expr = '${emit_name}(sizeof(${g.type_name(ret_t.elem_type)}))'
+						}
+					}
+				}
 				if has_callee_ret_typ {
 					call_expr = g.coerce_expr_to_type(call_expr, callee_ret_typ_id, val.typ)
 				}
@@ -1589,16 +1601,16 @@ fn (g Gen) is_known_c_symbol(name string) bool {
 	return match name {
 		'malloc', 'calloc', 'realloc', 'free', 'strlen', 'strcmp', 'strncmp', 'strcpy', 'strncpy',
 		'strcat', 'memcpy', 'memset', 'memmove', 'memcmp', 'puts', 'putchar', 'printf', 'fprintf',
-		'sprintf', 'snprintf', 'asprintf', 'fwrite', 'fflush', 'write', 'read', 'open', 'close',
-		'fopen', 'fclose', 'fseek', 'ftell', 'feof', 'ferror', 'rewind', 'getline', 'remove',
-		'popen', 'pclose', 'ftruncate', 'getcwd', 'getenv', 'setenv', 'unsetenv', 'realpath',
-		'access', 'stat', 'lstat', 'opendir', 'readdir', 'closedir', 'getpid', 'wait', 'isatty',
-		'clock_gettime', 'localtime_r', 'timegm', 'strerror', 'proc_pidpath', 'atexit',
-		'WIFEXITED', 'WEXITSTATUS', 'WIFSIGNALED', 'WTERMSIG', 'mach_absolute_time',
-		'mach_timebase_info', 'pthread_self', 'exit', 'abort', 'fmod', 'fabs', 'floor', 'ceil',
-		'sqrt', 'println', 'print', 'eprintln', 'malloc_noscan', 'v__malloc', 'vcalloc',
-		'vcalloc_noscan', '__at_least_one', 'vmemcpy', 'vmemset', 'vmemmove', 'v__puts',
-		'v__sprintf', 'v_realloc', 'realloc_data' {
+		'sprintf', 'snprintf', 'asprintf', 'fread', 'fwrite', 'fflush', 'write', 'read', 'open',
+		'close', 'fopen', 'fclose', 'fileno', '_fileno', 'fseek', 'ftell', 'feof', 'ferror',
+		'rewind', 'getline', 'remove', 'popen', 'pclose', 'ftruncate', 'getcwd', 'getenv',
+		'setenv', 'unsetenv', 'realpath', 'access', 'stat', 'lstat', 'opendir', 'readdir',
+		'closedir', 'getpid', 'wait', 'isatty', 'clock_gettime', 'localtime_r', 'timegm',
+		'strerror', 'proc_pidpath', 'atexit', 'WIFEXITED', 'WEXITSTATUS', 'WIFSIGNALED',
+		'WTERMSIG', 'mach_absolute_time', 'mach_timebase_info', 'pthread_self', 'exit', 'abort',
+		'fmod', 'fabs', 'floor', 'ceil', 'sqrt', 'println', 'print', 'eprintln', 'malloc_noscan',
+		'v__malloc', 'vcalloc', 'vcalloc_noscan', '__at_least_one', 'vmemcpy', 'vmemset',
+		'vmemmove', 'v__puts', 'v__sprintf', 'v_realloc', 'realloc_data' {
 			true
 		}
 		else {
@@ -1640,6 +1652,13 @@ fn (g Gen) coerce_known_c_symbol_arg(name string, arg_index int, arg_expr string
 		'open' {
 			if arg_index == 1 || arg_index == 2 {
 				'(int)(${arg_expr})'
+			} else {
+				arg_expr
+			}
+		}
+		'fileno', '_fileno' {
+			if arg_index == 0 {
+				'(void*)(uintptr_t)(${arg_expr})'
 			} else {
 				arg_expr
 			}
@@ -1781,8 +1800,22 @@ fn (g Gen) has_constructor_receiver_shape(func ssa.Function) bool {
 		return false
 	}
 	first_typ := g.mod.type_store.types[first_typ_id]
-	if first_typ.kind != .ptr_t || first_typ.elem_type <= 0
-		|| first_typ.elem_type >= g.mod.type_store.types.len {
+	mut recv_struct_typ_id := 0
+	if first_typ.kind == .ptr_t {
+		if first_typ.elem_type <= 0 || first_typ.elem_type >= g.mod.type_store.types.len {
+			return false
+		}
+		recv_struct_typ_id = first_typ.elem_type
+	} else if first_typ.kind == .struct_t {
+		// V2 can lower constructor receivers by value: `Type.new(...)`.
+		recv_struct_typ_id = first_typ_id
+	} else {
+		return false
+	}
+	if recv_struct_typ_id <= 0 || recv_struct_typ_id >= g.mod.type_store.types.len {
+		return false
+	}
+	if g.mod.type_store.types[recv_struct_typ_id].kind != .struct_t {
 		return false
 	}
 	ret_typ_id := func.typ
@@ -1791,9 +1824,9 @@ fn (g Gen) has_constructor_receiver_shape(func ssa.Function) bool {
 	}
 	ret_typ := g.mod.type_store.types[ret_typ_id]
 	if ret_typ.kind == .ptr_t {
-		return ret_typ.elem_type == first_typ.elem_type
+		return ret_typ.elem_type == recv_struct_typ_id
 	}
-	return ret_typ.kind == .struct_t && ret_typ_id == first_typ.elem_type
+	return ret_typ.kind == .struct_t && ret_typ_id == recv_struct_typ_id
 }
 
 fn (g Gen) uses_implicit_constructor_receiver_arg(func ssa.Function, arg_count int) bool {
@@ -2334,6 +2367,14 @@ fn (g Gen) coerce_expr_to_type(expr string, actual_typ_id int, expected_typ_id i
 	if expected.kind == .struct_t {
 		if actual.kind == .ptr_t && actual.elem_type == expected_typ_id {
 			return '*${expr}'
+		}
+		if actual.kind == .ptr_t && actual.elem_type > 0
+			&& actual.elem_type < g.mod.type_store.types.len {
+			elem := g.mod.type_store.types[actual.elem_type]
+			if elem.kind == .struct_t {
+				expected_name := g.type_name(expected_typ_id)
+				return '*(${expected_name}*)(${expr})'
+			}
 		}
 		if actual.kind == .struct_t {
 			if actual_typ_id != expected_typ_id {

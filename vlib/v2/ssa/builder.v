@@ -72,6 +72,8 @@ mut:
 
 	// Type alias resolution for method calls (e.g., Builder -> array)
 	type_alias_bases map[string]string // Type alias name -> base type name for methods
+	// Preserve alias-typed struct fields for method dispatch (e.g., Gen.sb -> Builder).
+	field_alias_types map[string]string // "<owner_type>.<field>" -> alias type name
 
 	// Enum type names for cast detection
 	enum_names map[string]bool
@@ -138,6 +140,7 @@ pub fn Builder.new_with_env(mod &Module, env &types.Environment) &Builder {
 		fn_type_aliases:       map[string]bool{}
 		fn_ptr_fields:         map[string]bool{}
 		type_alias_bases:      map[string]string{}
+		field_alias_types:     map[string]string{}
 		enum_names:            map[string]bool{}
 		flag_enum_names:       map[string]bool{}
 		type_modules:          map[string]string{}
@@ -622,6 +625,22 @@ fn (b &Builder) is_module_call_receiver(name string) bool {
 		'insel', 'util']
 }
 
+fn (b &Builder) is_known_c_symbol_name(name string) bool {
+	if name == '' {
+		return false
+	}
+	if b.env != unsafe { nil } {
+		if scope_ref := b.env.get_scope('C') {
+			mut scope := scope_ref
+			if _ := scope.lookup_parent(name, 0) {
+				return true
+			}
+		}
+	}
+	return name in ['fileno', 'fopen', 'fdopen', 'fclose', 'fflush', 'fprintf', 'sprintf', 'snprintf',
+		'strlen', 'strerror', 'malloc', 'calloc', 'realloc', 'free', 'open', 'close', 'read', 'write']
+}
+
 fn (mut b Builder) adjust_map_runtime_call_args(name string, mut args []ValueID) {
 	is_new_map_init_noscan := name == 'new_map_init_noscan_value'
 		|| name.ends_with('__new_map_init_noscan_value')
@@ -877,6 +896,67 @@ fn (b &Builder) resolve_receiver_method_name(recv_name string, mangled_method st
 		}
 	}
 	return ''
+}
+
+fn (b &Builder) receiver_method_symbol(recv_name string, mangled_method string) string {
+	if recv_name == '' || mangled_method == '' {
+		return ''
+	}
+	if recv_name.contains('__') {
+		return '${recv_name}__${mangled_method}'
+	}
+	recv_module := b.module_for_type_name(recv_name)
+	if recv_module != '' && recv_module != 'main' && recv_module != 'builtin' {
+		return '${recv_module}__${recv_name}__${mangled_method}'
+	}
+	return '${recv_name}__${mangled_method}'
+}
+
+fn (b &Builder) resolve_array_alias_method_name(recv_typ_id TypeID, mangled_method string) ?string {
+	if recv_typ_id <= 0 || recv_typ_id >= b.mod.type_store.types.len || mangled_method == '' {
+		return none
+	}
+	mut effective_recv_typ := recv_typ_id
+	recv_typ := b.mod.type_store.types[effective_recv_typ]
+	if recv_typ.kind == .ptr_t && recv_typ.elem_type > 0
+		&& recv_typ.elem_type < b.mod.type_store.types.len {
+		effective_recv_typ = recv_typ.elem_type
+	}
+	if effective_recv_typ <= 0 || effective_recv_typ >= b.mod.type_store.types.len {
+		return none
+	}
+	recv_info := b.mod.type_store.types[effective_recv_typ]
+	if recv_info.kind != .array_t && !b.is_runtime_array_struct_type(effective_recv_typ) {
+		return none
+	}
+	suffix := '__${mangled_method}'
+	mut non_base_matches := []string{}
+	for f in b.mod.funcs {
+		if !f.name.ends_with(suffix) || f.params.len == 0 {
+			continue
+		}
+		first_param := f.params[0]
+		if first_param <= 0 || first_param >= b.mod.values.len {
+			continue
+		}
+		param_typ_id := b.mod.values[first_param].typ
+		if param_typ_id <= 0 || param_typ_id >= b.mod.type_store.types.len {
+			continue
+		}
+		param_typ := b.mod.type_store.types[param_typ_id]
+		matches_receiver := param_typ_id == effective_recv_typ
+			|| (param_typ.kind == .ptr_t && param_typ.elem_type == effective_recv_typ)
+		if !matches_receiver {
+			continue
+		}
+		if !f.name.starts_with('array__') {
+			non_base_matches << f.name
+		}
+	}
+	if non_base_matches.len == 1 {
+		return non_base_matches[0]
+	}
+	return none
 }
 
 fn (b &Builder) get_struct_type_id(name string) ?TypeID {
@@ -1818,6 +1898,28 @@ fn (b &Builder) get_type_alias_base(name string) ?string {
 	return map_get_string(b.type_alias_bases, name)
 }
 
+fn (b &Builder) lookup_field_alias_type(owner_type string, field_name string) ?string {
+	if owner_type == '' || field_name == '' {
+		return none
+	}
+	mut candidates := []string{}
+	candidates << '${owner_type}.${field_name}'
+	canon_owner := b.canonical_struct_type_name(owner_type)
+	if canon_owner != owner_type {
+		candidates << '${canon_owner}.${field_name}'
+	}
+	short_owner := b.unqualified_type_name(owner_type)
+	if short_owner != owner_type {
+		candidates << '${short_owner}.${field_name}'
+	}
+	for candidate in candidates {
+		if alias_name := map_get_string(b.field_alias_types, candidate) {
+			return alias_name
+		}
+	}
+	return none
+}
+
 fn (b &Builder) get_func_ret_type(name string) ?TypeID {
 	return map_get_type_id(b.func_ret_types, name)
 }
@@ -2310,6 +2412,25 @@ fn (b &Builder) get_enum_value(name string) ?int {
 	return map_get_int(b.enum_values, name)
 }
 
+fn (b &Builder) enum_value_for_type_member(type_name string, member string) ?int {
+	if type_name == '' || member == '' {
+		return none
+	}
+	normalized := type_name.replace('.', '__')
+	mut candidates := []string{}
+	candidates << '${normalized}__${member}'
+	short_name := b.unqualified_type_name(normalized)
+	if short_name != '' && short_name != normalized {
+		candidates << '${short_name}__${member}'
+	}
+	for candidate in candidates {
+		if enum_val := b.get_enum_value(candidate) {
+			return enum_val
+		}
+	}
+	return none
+}
+
 fn (b &Builder) const_global_value(name string) ?i64 {
 	for g in b.mod.globals {
 		if g.name == name {
@@ -2428,9 +2549,129 @@ fn (mut b Builder) lookup_expr_type_from_env(pos token.Pos) ?TypeID {
 	return none
 }
 
+fn (b &Builder) lookup_expr_raw_type_from_env(pos token.Pos) ?types.Type {
+	if b.env == unsafe { nil } {
+		return none
+	}
+	if int(pos) <= 0 {
+		return none
+	}
+	if typ := b.env.get_expr_type(int(pos)) {
+		return typ
+	}
+	return none
+}
+
+fn (mut b Builder) lookup_named_raw_type(type_name string) ?types.Type {
+	if type_name == '' {
+		return none
+	}
+	normalized := type_name.replace('.', '__')
+	if normalized.contains('__') {
+		mod_name := normalized.all_before('__')
+		short_name := normalized.all_after_last('__')
+		if typ := b.lookup_type_in_scope(short_name, mod_name) {
+			return typ
+		}
+	} else {
+		mod_name := b.module_for_type_name(normalized)
+		if mod_name != '' {
+			if typ := b.lookup_type_in_scope(normalized, mod_name) {
+				return typ
+			}
+		}
+	}
+	if typ := b.lookup_type_in_scope(normalized, b.cur_module) {
+		return typ
+	}
+	if typ := b.lookup_type_in_scope(normalized, 'builtin') {
+		return typ
+	}
+	return none
+}
+
+fn (mut b Builder) infer_expr_raw_type(expr ast.Expr) ?types.Type {
+	base := b.unwrap_paren_expr(expr)
+	match base {
+		ast.Ident {
+			if raw_typ := b.lookup_var_type_from_env(base.name) {
+				return raw_typ
+			}
+			if struct_name := b.get_var_struct_type(base.name) {
+				if raw_typ := b.lookup_named_raw_type(struct_name) {
+					return raw_typ
+				}
+			}
+		}
+		ast.SelectorExpr {
+			if base.lhs is ast.SelectorExpr {
+				if owner_typ := b.infer_expr_raw_type(base.lhs) {
+					if field_typ := b.struct_field_type_from_types_type(owner_typ, base.rhs.name) {
+						return field_typ
+					}
+				}
+			}
+			if base.lhs is ast.Ident {
+				lhs_ident := base.lhs as ast.Ident
+				if owner_typ := b.lookup_var_type_from_env(lhs_ident.name) {
+					if field_typ := b.struct_field_type_from_types_type(owner_typ, base.rhs.name) {
+						return field_typ
+					}
+				}
+				if owner_name := b.get_var_struct_type(lhs_ident.name) {
+					if owner_typ := b.lookup_named_raw_type(owner_name) {
+						if field_typ := b.struct_field_type_from_types_type(owner_typ,
+							base.rhs.name)
+						{
+							return field_typ
+						}
+					}
+				}
+				if b.env != unsafe { nil } {
+					if scope_ref := b.env.get_scope(lhs_ident.name) {
+						mut scope := scope_ref
+						if obj := scope.lookup_parent(base.rhs.name, 0) {
+							return obj.typ()
+						}
+					}
+				}
+			}
+		}
+		ast.PrefixExpr {
+			if raw_typ := b.infer_expr_raw_type(base.expr) {
+				return raw_typ
+			}
+		}
+		else {}
+	}
+	return none
+}
+
+fn (mut b Builder) enum_context_type_name(expr ast.Expr) string {
+	pos := expr.pos()
+	if int(pos) > 0 {
+		if raw_typ := b.lookup_expr_raw_type_from_env(pos) {
+			type_name := b.extract_type_name(raw_typ)
+			if type_name != '' {
+				return type_name
+			}
+		}
+	}
+	if raw_typ := b.infer_expr_raw_type(expr) {
+		type_name := b.extract_type_name(raw_typ)
+		if type_name != '' {
+			return type_name
+		}
+	}
+	return ''
+}
+
 // extract_type_name extracts the name from a types.Type for receiver/type inference.
 fn (b &Builder) extract_type_name(t types.Type) string {
 	match t {
+		types.Enum {
+			return t.name
+		}
 		types.Struct {
 			return t.name
 		}
@@ -2548,6 +2789,14 @@ fn (mut b Builder) type_to_ssa(t types.Type) TypeID {
 			}
 			return b.mod.type_store.get_int(64)
 		}
+		types.OptionType {
+			base_type := b.type_to_ssa(t.base_type)
+			return b.ensure_option_like_type(base_type, false)
+		}
+		types.ResultType {
+			base_type := b.type_to_ssa(t.base_type)
+			return b.ensure_option_like_type(base_type, true)
+		}
 		types.Struct {
 			// Check if already registered
 			if struct_id := b.get_struct_type_id(t.name) {
@@ -2597,6 +2846,28 @@ fn (mut b Builder) type_to_ssa(t types.Type) TypeID {
 			return 0
 		}
 		types.Alias {
+			// Checker aliases for module-qualified structs can carry a primitive
+			// fallback base type. Prefer already-registered struct ids by alias name.
+			if struct_id := b.get_struct_type_id(t.name) {
+				return struct_id
+			}
+			if t.name.contains('.') {
+				alias_mod := t.name.all_before_last('.')
+				alias_type := t.name.all_after_last('.')
+				if resolved := b.lookup_type_in_scope(alias_type, alias_mod) {
+					if resolved is types.Struct {
+						return b.type_to_ssa(resolved)
+					}
+				}
+			} else if t.name.contains('__') {
+				alias_mod := t.name.all_before('__')
+				alias_type := t.name.all_after_last('__')
+				if resolved := b.lookup_type_in_scope(alias_type, alias_mod) {
+					if resolved is types.Struct {
+						return b.type_to_ssa(resolved)
+					}
+				}
+			}
 			if t.base_type is types.Alias {
 				if t.base_type.name == t.name {
 					return b.type_to_ssa_fallback(t)
@@ -2733,12 +3004,28 @@ fn (mut b Builder) ast_type_to_ssa(typ ast.Expr) TypeID {
 				if struct_t := b.get_struct_type_id(qualified_name) {
 					return struct_t
 				}
+				if resolved := b.lookup_type_in_scope(typ.rhs.name, typ.lhs.name) {
+					if resolved is types.Struct {
+						return b.type_to_ssa(resolved)
+					}
+					if resolved is types.Alias {
+						return b.type_to_ssa(resolved)
+					}
+				}
 				if map_has_key_bool(b.enum_names, qualified_name) {
 					return b.mod.type_store.get_int(64)
 				}
 			}
 			if struct_t := b.get_struct_type_id(typ.rhs.name) {
 				return struct_t
+			}
+			if resolved := b.lookup_type_in_scope(typ.rhs.name, b.cur_module) {
+				if resolved is types.Struct {
+					return b.type_to_ssa(resolved)
+				}
+				if resolved is types.Alias {
+					return b.type_to_ssa(resolved)
+				}
 			}
 			if map_has_key_bool(b.enum_names, typ.rhs.name) {
 				return b.mod.type_store.get_int(64)
@@ -3743,6 +4030,52 @@ fn (mut b Builder) infer_array_elem_type_from_base_expr(expr ast.Expr) ?TypeID {
 						}
 					}
 				}
+				// Fallback: infer owner struct from SSA variable slot when local
+				// scope lookups are unavailable (e.g. transformed for-in temps).
+				if owner_ptr := b.get_var_ptr(lhs_ident.name) {
+					if owner_ptr > 0 && owner_ptr < b.mod.values.len {
+						slot_typ_id := b.mod.values[owner_ptr].typ
+						if slot_typ_id > 0 && slot_typ_id < b.mod.type_store.types.len {
+							slot_typ := b.mod.type_store.types[slot_typ_id]
+							mut owner_struct_typ_id := TypeID(0)
+							if slot_typ.kind == .ptr_t {
+								owner_struct_typ_id = slot_typ.elem_type
+							} else {
+								owner_struct_typ_id = slot_typ_id
+							}
+							if owner_struct_typ_id > 0
+								&& owner_struct_typ_id < b.mod.type_store.types.len {
+								owner_typ := b.mod.type_store.types[owner_struct_typ_id]
+								if owner_typ.kind == .ptr_t && owner_typ.elem_type > 0
+									&& owner_typ.elem_type < b.mod.type_store.types.len {
+									owner_struct_typ_id = owner_typ.elem_type
+								}
+								mut owner_names := []string{}
+								for candidate_name, candidate_id in b.struct_types {
+									if candidate_id == owner_struct_typ_id {
+										owner_names << candidate_name
+									}
+								}
+								if owner_names.len == 0 {
+									if owner_name := b.struct_name_from_type_id(owner_struct_typ_id) {
+										owner_names << owner_name
+									}
+								}
+								for owner_name in owner_names {
+									if owner_raw_typ := b.lookup_named_raw_type(owner_name) {
+										if field_typ := b.struct_field_type_from_types_type(owner_raw_typ,
+											base.rhs.name)
+										{
+											if elem_t := b.array_elem_type_from_types_type(field_typ) {
+												return elem_t
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
 				// Module-qualified globals/constants (e.g. os.args).
 				if b.env != unsafe { nil } {
 					if scope_ref := b.env.get_scope(lhs_ident.name) {
@@ -3811,11 +4144,20 @@ fn (b &Builder) resolve_module_type_method_call_name(receiver ast.SelectorExpr, 
 	if _ := b.get_var_ptr(module_name) {
 		return none
 	}
-	if !b.is_module_call_receiver(module_name) {
-		return none
-	}
 	short_type_name := receiver.rhs.name
 	if short_type_name == '' {
+		return none
+	}
+	mut module_receiver := b.is_module_call_receiver(module_name)
+	// Keep static type calls resilient when module alias information is incomplete
+	// during bootstrap (e.g. `parser.Parser.new(...)`).
+	if !module_receiver && short_type_name.len > 0 {
+		first := short_type_name[0]
+		if first >= `A` && first <= `Z` {
+			module_receiver = true
+		}
+	}
+	if !module_receiver {
 		return none
 	}
 	mut candidates := []string{}
@@ -3834,6 +4176,56 @@ fn (b &Builder) resolve_module_type_method_call_name(receiver ast.SelectorExpr, 
 	}
 	if module_name != 'C' && module_name != 'builtin' {
 		return '${module_name}__${short_type_name}__${method_name}'
+	}
+	return none
+}
+
+fn (b &Builder) is_likely_type_name(name string) bool {
+	if name.len == 0 {
+		return false
+	}
+	first := name[0]
+	return first >= `A` && first <= `Z`
+}
+
+fn (b &Builder) resolve_type_static_method_call_name(type_name string, method_name string) ?string {
+	if type_name == '' || method_name == '' {
+		return none
+	}
+	mut candidates := []string{}
+	if resolved := b.find_module_prefixed_receiver_type(type_name, method_name) {
+		candidates << '${resolved}__${method_name}'
+	}
+	mod_name := b.module_for_type_name(type_name)
+	if mod_name != '' && mod_name != 'main' && mod_name != 'builtin' {
+		candidates << '${mod_name}__${type_name}__${method_name}'
+		candidates << '${mod_name}__${type_name.to_lower()}__${method_name}'
+	}
+	if !type_name.contains('__') && b.cur_module != '' && b.cur_module != 'main'
+		&& b.cur_module != 'builtin' {
+		candidates << '${b.cur_module}__${type_name}__${method_name}'
+		candidates << '${b.cur_module}__${type_name.to_lower()}__${method_name}'
+	}
+	candidates << '${type_name}__${method_name}'
+	candidates << '${type_name.to_lower()}__${method_name}'
+	mut seen := map[string]bool{}
+	for candidate in candidates {
+		if candidate == '' || map_has_key_bool(seen, candidate) {
+			continue
+		}
+		seen[candidate] = true
+		if map_has_key_type_id(b.func_ret_types, candidate) || b.find_function(candidate) >= 0 {
+			return candidate
+		}
+	}
+	// Keep static type method calls deterministic even if function symbols are not
+	// registered yet at this point.
+	if b.is_likely_type_name(type_name) {
+		if !type_name.contains('__') && b.cur_module != '' && b.cur_module != 'main'
+			&& b.cur_module != 'builtin' {
+			return '${b.cur_module}__${type_name}__${method_name}'
+		}
+		return '${type_name}__${method_name}'
 	}
 	return none
 }
@@ -5170,9 +5562,47 @@ fn (mut b Builder) stmt(node ast.Stmt) {
 							} else {
 								TypeID(0)
 							}
+							data_idx := b.field_index_by_name(declared_ret_type, 'data')
+							data_field_type := if data_idx >= 0
+								&& data_idx < b.mod.type_store.types[declared_ret_type].fields.len {
+								b.mod.type_store.types[declared_ret_type].fields[data_idx]
+							} else {
+								TypeID(0)
+							}
+							mut fits_data_payload := false
+							if ret_val_type > 0 && data_field_type > 0
+								&& ret_val_type < b.mod.type_store.types.len
+								&& data_field_type < b.mod.type_store.types.len {
+								if ret_val_type == data_field_type {
+									fits_data_payload = true
+								} else {
+									data_info := b.mod.type_store.types[data_field_type]
+									ret_info := b.mod.type_store.types[ret_val_type]
+									if data_info.kind == .int_t && ret_info.kind == .int_t {
+										fits_data_payload = true
+									} else if data_info.kind == .float_t
+										&& ret_info.kind in [.float_t, .int_t] {
+										fits_data_payload = true
+									} else if data_info.kind == .ptr_t
+										&& ret_info.kind in [.ptr_t, .int_t] {
+										fits_data_payload = true
+									} else if data_info.kind == .struct_t
+										&& ret_info.kind == .struct_t {
+										if data_name := b.struct_name_from_type_id(data_field_type) {
+											if ret_name := b.struct_name_from_type_id(ret_val_type) {
+												fits_data_payload = data_name == ret_name
+											}
+										}
+									}
+								}
+							}
 							mut is_error_ret := false
 							if ret_val_type > 0 && err_field_type > 0
 								&& ret_val_type == err_field_type {
+								is_error_ret = true
+							} else if ret_val_type > 0 && data_field_type > 0 && !fits_data_payload {
+								// In `!T` returns, values that do not match payload `T`
+								// are treated as error payloads (e.g. `return Eof{}`).
 								is_error_ret = true
 							}
 							if is_none_ret {
@@ -5182,6 +5612,10 @@ fn (mut b Builder) stmt(node ast.Stmt) {
 								ret_val = b.wrap_option_like_value(declared_ret_type,
 									1, 0, ret_val)
 							} else {
+								if data_field_type > 0 && ret_val_type > 0
+									&& ret_val_type != data_field_type {
+									ret_val = b.coerce_value_to_type(ret_val, data_field_type)
+								}
 								ret_val = b.wrap_option_like_value(declared_ret_type,
 									0, ret_val, 0)
 							}
@@ -5332,6 +5766,28 @@ fn (mut b Builder) stmt(node ast.Stmt) {
 				field_type := b.ast_type_to_ssa(field.typ)
 				field_types << field_type
 				field_names << field.name
+
+				// Track declared field type names so receiver dispatch on selector
+				// expressions can preserve declared methods (including aliases).
+				mut field_decl_type_names := []string{}
+				if field.typ is ast.Ident {
+					field_decl_type_names << field.typ.name
+				} else if field.typ is ast.SelectorExpr {
+					field_decl_type_names << field.typ.rhs.name
+					if field.typ.lhs is ast.Ident {
+						field_decl_type_names << '${field.typ.lhs.name}__${field.typ.rhs.name}'
+					}
+				}
+				if field_decl_type_names.len > 0 {
+					owner_canon := b.canonical_struct_type_name(node.name)
+					for decl_type_name in field_decl_type_names {
+						if decl_type_name == '' {
+							continue
+						}
+						b.field_alias_types['${node.name}.${field.name}'] = decl_type_name
+						b.field_alias_types['${owner_canon}.${field.name}'] = decl_type_name
+					}
+				}
 
 				// Check if field type is a function pointer type alias or FnType
 				if field.typ is ast.Ident {
@@ -5644,9 +6100,27 @@ fn (mut b Builder) expr(node ast.Expr) ValueID {
 					i64_t := b.mod.type_store.get_int(64)
 					return b.mod.add_value_node(.constant, i64_t, '${enum_val}', 0)
 				}
+				// Handle module-qualified enum members lowered as `mod.value` by
+				// using checker-provided expression type when available.
+				if raw_typ := b.lookup_expr_raw_type_from_env(node.pos) {
+					enum_type_name := b.extract_type_name(raw_typ)
+					if enum_val := b.enum_value_for_type_member(enum_type_name, node.rhs.name) {
+						i64_t := b.mod.type_store.get_int(64)
+						return b.mod.add_value_node(.constant, i64_t, '${enum_val}', 0)
+					}
+				}
 			}
 			// Check for enum shorthand (.value) - LHS is EmptyExpr
 			if node.lhs is ast.EmptyExpr {
+				// Prefer checker-provided expression type for `.value` shorthands.
+				// This avoids ambiguous suffix matches like `.unknown`.
+				if raw_typ := b.lookup_expr_raw_type_from_env(node.pos) {
+					enum_name := b.extract_type_name(raw_typ)
+					if enum_val := b.enum_value_for_type_member(enum_name, node.rhs.name) {
+						i64_t := b.mod.type_store.get_int(64)
+						return b.mod.add_value_node(.constant, i64_t, '${enum_val}', 0)
+					}
+				}
 				if b.cur_match_type != '' {
 					enum_name := '${b.cur_match_type}__${node.rhs.name}'
 					if enum_val := b.get_enum_value(enum_name) {
@@ -6037,12 +6511,34 @@ fn (mut b Builder) expr_init(node ast.InitExpr) ValueID {
 	// Struct Init: MyStruct{ a: 1, b: 2 }
 	// 1. Allocate Struct
 	// Need to find the TypeID for the struct.
-	mut struct_t := 0
+	mut struct_t := TypeID(0)
 
 	// Try to get struct type from the type name in the init expression
 	if node.typ is ast.Ident {
 		if st := b.get_struct_type_id(node.typ.name) {
 			struct_t = st
+		}
+	} else if node.typ is ast.SelectorExpr {
+		if node.typ.lhs is ast.Ident {
+			qualified_name := '${node.typ.lhs.name}__${node.typ.rhs.name}'
+			if st := b.get_struct_type_id(qualified_name) {
+				struct_t = st
+			}
+		}
+		if struct_t == 0 {
+			if st := b.get_struct_type_id(node.typ.rhs.name) {
+				struct_t = st
+			}
+		}
+	}
+
+	// Fallback: use generic type lowering when available.
+	if struct_t == 0 {
+		inferred_t := b.ast_type_to_ssa(node.typ)
+		if inferred_t > 0 && inferred_t < b.mod.type_store.types.len {
+			if b.mod.type_store.types[inferred_t].kind == .struct_t {
+				struct_t = inferred_t
+			}
 		}
 	}
 
@@ -6092,6 +6588,33 @@ fn (mut b Builder) expr_init(node ast.InitExpr) ValueID {
 		if expr := init_fields[field_name] {
 			// Explicitly initialized
 			mut val := b.expr(expr)
+			// When a struct field is initialized from an identifier, `b.expr` can
+			// sometimes lower it to an integer payload value instead of the full
+			// struct (notably for sum-type alias fields like `ast.Expr`).
+			// In that case, force a typed load from the source address.
+			if field_type > 0 && field_type < b.mod.type_store.types.len && val > 0
+				&& val < b.mod.values.len {
+				field_info := b.mod.type_store.types[field_type]
+				val_typ := b.mod.values[val].typ
+				val_kind := if val_typ > 0 && val_typ < b.mod.type_store.types.len {
+					b.mod.type_store.types[val_typ].kind
+				} else {
+					TypeKind.void_t
+				}
+				if field_info.kind == .struct_t && val_kind != .struct_t {
+					src_ptr := b.addr(expr)
+					if src_ptr > 0 && src_ptr < b.mod.values.len {
+						src_ptr_typ := b.mod.values[src_ptr].typ
+						if src_ptr_typ > 0 && src_ptr_typ < b.mod.type_store.types.len {
+							src_ptr_info := b.mod.type_store.types[src_ptr_typ]
+							if src_ptr_info.kind == .ptr_t {
+								val = b.mod.add_instr(.load, b.cur_block, field_type,
+									[src_ptr])
+							}
+						}
+					}
+				}
+			}
 			if b.is_sum_type_id(struct_t) && field_name == '_data' {
 				if val > 0 && val < b.mod.values.len {
 					val_typ := b.mod.values[val].typ
@@ -6379,8 +6902,41 @@ fn (mut b Builder) expr_infix(node ast.InfixExpr) ValueID {
 	// Note: String concatenation (str1 + str2 -> string_plus, s1 + s2 + s3 -> string_plus_two)
 	// is fully desugared by the transformer
 
-	mut left := b.expr(node.lhs)
-	mut right := b.expr(node.rhs)
+	mut left := ValueID(0)
+	mut right := ValueID(0)
+	mut has_left := false
+	mut has_right := false
+	// Resolve shorthand enum operands using the opposite side's checker type.
+	if node.lhs is ast.SelectorExpr {
+		if node.lhs.lhs is ast.EmptyExpr {
+			rhs_type_name := b.enum_context_type_name(node.rhs)
+			if rhs_type_name != '' {
+				if enum_val := b.enum_value_for_type_member(rhs_type_name, node.lhs.rhs.name) {
+					i64_t := b.mod.type_store.get_int(64)
+					left = b.mod.add_value_node(.constant, i64_t, '${enum_val}', 0)
+					has_left = true
+				}
+			}
+		}
+	}
+	if node.rhs is ast.SelectorExpr {
+		if node.rhs.lhs is ast.EmptyExpr {
+			lhs_type_name := b.enum_context_type_name(node.lhs)
+			if lhs_type_name != '' {
+				if enum_val := b.enum_value_for_type_member(lhs_type_name, node.rhs.rhs.name) {
+					i64_t := b.mod.type_store.get_int(64)
+					right = b.mod.add_value_node(.constant, i64_t, '${enum_val}', 0)
+					has_right = true
+				}
+			}
+		}
+	}
+	if !has_left {
+		left = b.expr(node.lhs)
+	}
+	if !has_right {
+		right = b.expr(node.rhs)
+	}
 
 	// Get operand types for type propagation
 	left_typ := b.mod.values[left].typ
@@ -7535,7 +8091,8 @@ fn (mut b Builder) expr_call(node ast.CallExpr) ValueID {
 		}
 		// Resolve intra-module calls: if name has no module prefix
 		// and we're in a non-main/non-builtin module, try with module prefix
-		if !name.contains('__') && b.cur_module != 'main' && b.cur_module != 'builtin' {
+		if !name.contains('__') && b.cur_module != 'main' && b.cur_module != 'builtin'
+			&& !b.is_known_c_symbol_name(name) {
 			prefixed := b.cur_module + '__' + name
 			if map_has_key_type_id(b.func_ret_types, prefixed) {
 				name = prefixed
@@ -7860,37 +8417,69 @@ fn (mut b Builder) expr_call(node ast.CallExpr) ValueID {
 								recv_typ := b.mod.type_store.types[recv_typ_id]
 								if recv_typ.kind == .struct_t {
 									if recv_name := b.struct_name_from_type_id(recv_typ_id) {
-										candidate := b.resolve_receiver_method_name(recv_name,
-											mangled_method_name)
-										if candidate != '' {
-											name = candidate
-											is_method_call = true
-											receiver_val = b.mod.add_instr(.load, b.cur_block,
-												recv_typ_id, [var_ptr])
-											if map_has_key_bool(b.flag_enum_names, recv_name)
-												&& mangled_method_name in ['has', 'all'] {
-												flag_enum_receiver_type = recv_name
+										mut handled := false
+										if recv_name == 'array'
+											|| b.is_runtime_array_struct_type(recv_typ_id) {
+											if alias_method := b.resolve_array_alias_method_name(recv_typ_id,
+												mangled_method_name)
+											{
+												name = alias_method
+												is_method_call = true
+												receiver_val = b.mod.add_instr(.load,
+													b.cur_block, recv_typ_id, [
+													var_ptr,
+												])
+												handled = true
+											}
+										}
+										if !handled {
+											candidate := b.resolve_receiver_method_name(recv_name,
+												mangled_method_name)
+											if candidate != '' {
+												name = candidate
+												is_method_call = true
+												receiver_val = b.mod.add_instr(.load,
+													b.cur_block, recv_typ_id, [
+													var_ptr,
+												])
+												if map_has_key_bool(b.flag_enum_names, recv_name)
+													&& mangled_method_name in ['has', 'all'] {
+													flag_enum_receiver_type = recv_name
+												}
 											}
 										}
 									}
+								} else if alias_method := b.resolve_array_alias_method_name(recv_typ_id,
+									mangled_method_name)
+								{
+									name = alias_method
+									is_method_call = true
+									receiver_val = b.mod.add_instr(.load, b.cur_block,
+										recv_typ_id, [var_ptr])
 								}
 							}
 						}
 					}
 				}
 				if !is_method_call {
-					inferred_type := b.infer_receiver_type(mangled_method_name)
-					if inferred_type != '' {
-						name = '${inferred_type}__${mangled_method_name}'
-						is_method_call = true
-						receiver_val = b.expr(ast.Expr(lhs.lhs))
-						// Check if this is a flag enum method
-						if map_has_key_bool(b.flag_enum_names, inferred_type)
-							&& mangled_method_name in ['has', 'all'] {
-							flag_enum_receiver_type = inferred_type
-						}
+					if static_name := b.resolve_type_static_method_call_name(receiver_name,
+						mangled_method_name)
+					{
+						name = static_name
 					} else {
-						name = mangled_method_name
+						inferred_type := b.infer_receiver_type(mangled_method_name)
+						if inferred_type != '' {
+							name = '${inferred_type}__${mangled_method_name}'
+							is_method_call = true
+							receiver_val = b.expr(ast.Expr(lhs.lhs))
+							// Check if this is a flag enum method
+							if map_has_key_bool(b.flag_enum_names, inferred_type)
+								&& mangled_method_name in ['has', 'all'] {
+								flag_enum_receiver_type = inferred_type
+							}
+						} else {
+							name = mangled_method_name
+						}
 					}
 				}
 			}
@@ -7912,47 +8501,142 @@ fn (mut b Builder) expr_call(node ast.CallExpr) ValueID {
 				'>=' { 'ge' }
 				else { mname }
 			}
-			receiver_val = b.expr(lhs.lhs)
-			mut resolved := false
-			if receiver_val > 0 && receiver_val < b.mod.values.len {
-				mut recv_typ_id := b.mod.values[receiver_val].typ
-				if recv_typ_id > 0 && recv_typ_id < b.mod.type_store.types.len {
-					recv_typ := b.mod.type_store.types[recv_typ_id]
-					if recv_typ.kind == .ptr_t && recv_typ.elem_type > 0
-						&& recv_typ.elem_type < b.mod.type_store.types.len
-						&& b.mod.type_store.types[recv_typ.elem_type].kind == .struct_t {
-						recv_typ_id = recv_typ.elem_type
-					}
-					if recv_typ_id > 0 && recv_typ_id < b.mod.type_store.types.len
-						&& b.mod.type_store.types[recv_typ_id].kind == .struct_t {
-						if recv_name := b.struct_name_from_type_id(recv_typ_id) {
-							candidate := b.resolve_receiver_method_name(recv_name, mangled_mname)
-							if candidate != '' {
-								name = candidate
-								resolved = true
-								if map_has_key_bool(b.flag_enum_names, recv_name)
-									&& mangled_mname in ['has', 'all'] {
-									flag_enum_receiver_type = recv_name
+			if lhs.lhs is ast.SelectorExpr {
+				if static_name := b.resolve_module_type_method_call_name(lhs.lhs, mangled_mname) {
+					name = static_name
+				}
+			}
+			if name == '' {
+				receiver_val = b.expr(lhs.lhs)
+				mut resolved := false
+				if receiver_val > 0 && receiver_val < b.mod.values.len {
+					mut recv_typ_id := b.mod.values[receiver_val].typ
+					if recv_typ_id > 0 && recv_typ_id < b.mod.type_store.types.len {
+						recv_typ := b.mod.type_store.types[recv_typ_id]
+						if recv_typ.kind == .ptr_t && recv_typ.elem_type > 0
+							&& recv_typ.elem_type < b.mod.type_store.types.len
+							&& b.mod.type_store.types[recv_typ.elem_type].kind == .struct_t {
+							recv_typ_id = recv_typ.elem_type
+						}
+						if recv_typ_id > 0 && recv_typ_id < b.mod.type_store.types.len
+							&& b.mod.type_store.types[recv_typ_id].kind == .struct_t {
+							if recv_name := b.struct_name_from_type_id(recv_typ_id) {
+								mut handled := false
+								if recv_name == 'array'
+									|| b.is_runtime_array_struct_type(recv_typ_id) {
+									if alias_method := b.resolve_array_alias_method_name(recv_typ_id,
+										mangled_mname)
+									{
+										name = alias_method
+										resolved = true
+										handled = true
+									}
+								}
+								if !handled {
+									candidate := b.resolve_receiver_method_name(recv_name,
+										mangled_mname)
+									if candidate != '' {
+										if recv_name == 'array' && lhs.lhs is ast.SelectorExpr {
+											// Defer base array method binding for selector receivers,
+											// so alias-specific method names can be resolved below.
+										} else {
+											name = candidate
+											resolved = true
+											if map_has_key_bool(b.flag_enum_names, recv_name)
+												&& mangled_mname in ['has', 'all'] {
+												flag_enum_receiver_type = recv_name
+											}
+										}
+									}
 								}
 							}
 						}
 					}
 				}
-			}
-			if !resolved {
-				inferred_type := b.infer_receiver_type(mangled_mname)
-				if inferred_type != '' {
-					name = '${inferred_type}__${mangled_mname}'
-					// Check if this is a flag enum method
-					if map_has_key_bool(b.flag_enum_names, inferred_type)
-						&& mangled_mname in ['has', 'all'] {
-						flag_enum_receiver_type = inferred_type
+				if !resolved && receiver_val > 0 && receiver_val < b.mod.values.len {
+					if alias_method := b.resolve_array_alias_method_name(b.mod.values[receiver_val].typ,
+						mangled_mname)
+					{
+						name = alias_method
+						resolved = true
 					}
-				} else {
-					name = mangled_mname
 				}
+				if !resolved {
+					if lhs.lhs is ast.SelectorExpr && lhs.lhs.lhs is ast.Ident {
+						owner_name := lhs.lhs.lhs.name
+						field_name := lhs.lhs.rhs.name
+						if owner_type := b.get_local_struct_type(owner_name) {
+							if alias_type := b.lookup_field_alias_type(owner_type, field_name) {
+								candidate := b.resolve_receiver_method_name(alias_type,
+									mangled_mname)
+								if candidate != '' {
+									name = candidate
+									resolved = true
+								} else {
+									fallback_name := b.receiver_method_symbol(alias_type,
+										mangled_mname)
+									if fallback_name != '' {
+										name = fallback_name
+										resolved = true
+									}
+								}
+							}
+						}
+					}
+				}
+				if !resolved {
+					// Preserve alias-specific methods for non-struct receivers
+					// (e.g. strings.Builder = []u8; use strings__Builder__str,
+					// not array__str).
+					alias_recv_name := b.enum_context_type_name(lhs.lhs)
+					if alias_recv_name != '' {
+						candidate := b.resolve_receiver_method_name(alias_recv_name, mangled_mname)
+						if candidate != '' {
+							name = candidate
+							resolved = true
+						} else {
+							short_alias := b.unqualified_type_name(alias_recv_name)
+							if short_alias != alias_recv_name {
+								short_candidate := b.resolve_receiver_method_name(short_alias,
+									mangled_mname)
+								if short_candidate != '' {
+									name = short_candidate
+									resolved = true
+								} else {
+									fallback_name := b.receiver_method_symbol(short_alias,
+										mangled_mname)
+									if fallback_name != '' {
+										name = fallback_name
+										resolved = true
+									}
+								}
+							}
+							if !resolved {
+								fallback_name := b.receiver_method_symbol(alias_recv_name,
+									mangled_mname)
+								if fallback_name != '' {
+									name = fallback_name
+									resolved = true
+								}
+							}
+						}
+					}
+				}
+				if !resolved {
+					inferred_type := b.infer_receiver_type(mangled_mname)
+					if inferred_type != '' {
+						name = '${inferred_type}__${mangled_mname}'
+						// Check if this is a flag enum method
+						if map_has_key_bool(b.flag_enum_names, inferred_type)
+							&& mangled_mname in ['has', 'all'] {
+							flag_enum_receiver_type = inferred_type
+						}
+					} else {
+						name = mangled_mname
+					}
+				}
+				is_method_call = true
 			}
-			is_method_call = true
 		}
 	}
 
@@ -8081,46 +8765,13 @@ fn (mut b Builder) expr_string_inter_literal(node ast.StringInterLiteral) ValueI
 		// Add format specifier and argument for interpolation
 		if i < node.inters.len {
 			inter := node.inters[i]
-
-			// Check if this is a string type expression
-			mut is_string_type := false
-			if inter.expr is ast.Ident {
-				if t := b.get_var_struct_type(inter.expr.name) {
-					if t == 'string' {
-						is_string_type = true
-					}
-				}
-			}
-
-			if is_string_type {
-				// For strings, extract the .str field (index 0) and use %s format
-				// String struct: { str *char, len int, is_lit int }
-				// We need to get the char pointer (field 0)
-				//
-				// Variable layout: b.addr() -> ptr to slot -> ptr to string struct
-				// So we need to: load(addr) -> ptr to struct, then GEP to field 0
-				var_slot := b.addr(inter.expr)
-				// Load the string pointer from the variable slot
-				string_struct_ptr := b.mod.add_instr(.load, b.cur_block, ptr_t, [
-					var_slot,
-				])
-				// GEP to get address of .str field (index 0)
-				zero_idx := b.mod.add_value_node(.constant, i64_t, '0', 0)
-				str_field_ptr := b.mod.add_instr(.get_element_ptr, b.cur_block, ptr_t,
-					[
-					string_struct_ptr,
-					zero_idx,
-				])
-				// Load the char* from the .str field
-				str_val := b.mod.add_instr(.load, b.cur_block, ptr_t, [str_field_ptr])
-				args << str_val
+			arg_val := b.expr(inter.expr)
+			if str_ptr := b.string_data_ptr_from_value(arg_val) {
+				args << str_ptr
 				format_str += '%s'
 			} else {
-				// Evaluate the interpolated expression
-				arg_val := b.expr(inter.expr)
 				args << arg_val
-
-				// Determine format specifier based on format type
+				// Determine format specifier based on format type.
 				format_str += b.get_printf_format(inter)
 			}
 		}
@@ -8151,15 +8802,17 @@ fn (mut b Builder) expr_string_inter_literal(node ast.StringInterLiteral) ValueI
 	strlen_result := b.mod.add_instr(.call, b.cur_block, i64_t, [strlen_fn, buf_ptr])
 
 	// 6. Create string struct by value using inline_string_init instruction
-	// This will generate: (string){buf, strlen_result, 0}
+	// The interpolation buffer lives on the stack, so mark this string as non-owned
+	// (`is_lit = 1`) to prevent string__free from freeing a non-heap pointer.
+	// This will generate: (string){buf, strlen_result, 1}
 	// ARM64 backend materializes this as pointer to stack-resident struct
 	string_type_id := b.struct_types['string']
 	string_ptr_type := b.mod.type_store.get_ptr(string_type_id)
-	zero := b.mod.add_value_node(.constant, i64_t, '0', 0)
+	one := b.mod.add_value_node(.constant, i64_t, '1', 1)
 	return b.mod.add_instr(.inline_string_init, b.cur_block, string_ptr_type, [
 		buf_ptr,
 		strlen_result,
-		zero,
+		one,
 	])
 }
 
@@ -8281,7 +8934,8 @@ fn (mut b Builder) expr_call_or_cast(node ast.CallOrCastExpr) ValueID {
 			}
 		}
 		// Resolve intra-module calls
-		if !name.contains('__') && b.cur_module != 'main' && b.cur_module != 'builtin' {
+		if !name.contains('__') && b.cur_module != 'main' && b.cur_module != 'builtin'
+			&& !b.is_known_c_symbol_name(name) {
 			prefixed := b.cur_module + '__' + name
 			if map_has_key_type_id(b.func_ret_types, prefixed) {
 				name = prefixed
@@ -8564,37 +9218,69 @@ fn (mut b Builder) expr_call_or_cast(node ast.CallOrCastExpr) ValueID {
 								recv_typ := b.mod.type_store.types[recv_typ_id]
 								if recv_typ.kind == .struct_t {
 									if recv_name := b.struct_name_from_type_id(recv_typ_id) {
-										candidate := b.resolve_receiver_method_name(recv_name,
-											mangled_method)
-										if candidate != '' {
-											name = candidate
-											is_method_call = true
-											receiver_val = b.mod.add_instr(.load, b.cur_block,
-												recv_typ_id, [var_ptr])
-											if map_has_key_bool(b.flag_enum_names, recv_name)
-												&& mangled_method in ['has', 'all'] {
-												flag_enum_receiver_type = recv_name
+										mut handled := false
+										if recv_name == 'array'
+											|| b.is_runtime_array_struct_type(recv_typ_id) {
+											if alias_method := b.resolve_array_alias_method_name(recv_typ_id,
+												mangled_method)
+											{
+												name = alias_method
+												is_method_call = true
+												receiver_val = b.mod.add_instr(.load,
+													b.cur_block, recv_typ_id, [
+													var_ptr,
+												])
+												handled = true
+											}
+										}
+										if !handled {
+											candidate := b.resolve_receiver_method_name(recv_name,
+												mangled_method)
+											if candidate != '' {
+												name = candidate
+												is_method_call = true
+												receiver_val = b.mod.add_instr(.load,
+													b.cur_block, recv_typ_id, [
+													var_ptr,
+												])
+												if map_has_key_bool(b.flag_enum_names, recv_name)
+													&& mangled_method in ['has', 'all'] {
+													flag_enum_receiver_type = recv_name
+												}
 											}
 										}
 									}
+								} else if alias_method := b.resolve_array_alias_method_name(recv_typ_id,
+									mangled_method)
+								{
+									name = alias_method
+									is_method_call = true
+									receiver_val = b.mod.add_instr(.load, b.cur_block,
+										recv_typ_id, [var_ptr])
 								}
 							}
 						}
 					}
 				}
 				if !is_method_call {
-					inferred_type := b.infer_receiver_type(mangled_method)
-					if inferred_type != '' {
-						name = '${inferred_type}__${mangled_method}'
-						is_method_call = true
-						receiver_val = b.expr(ast.Expr(node.lhs.lhs))
-						// Check if this is a flag enum method - SET cur_match_type
-						if map_has_key_bool(b.flag_enum_names, inferred_type)
-							&& mangled_method in ['has', 'all'] {
-							flag_enum_receiver_type = inferred_type
-						}
+					if static_name := b.resolve_type_static_method_call_name(receiver_name,
+						mangled_method)
+					{
+						name = static_name
 					} else {
-						name = mangled_method
+						inferred_type := b.infer_receiver_type(mangled_method)
+						if inferred_type != '' {
+							name = '${inferred_type}__${mangled_method}'
+							is_method_call = true
+							receiver_val = b.expr(ast.Expr(node.lhs.lhs))
+							// Check if this is a flag enum method - SET cur_match_type
+							if map_has_key_bool(b.flag_enum_names, inferred_type)
+								&& mangled_method in ['has', 'all'] {
+								flag_enum_receiver_type = inferred_type
+							}
+						} else {
+							name = mangled_method
+						}
 					}
 				}
 			}
@@ -8616,47 +9302,141 @@ fn (mut b Builder) expr_call_or_cast(node ast.CallOrCastExpr) ValueID {
 				'>=' { 'ge' }
 				else { mname }
 			}
-			receiver_val = b.expr(node.lhs.lhs)
-			mut resolved := false
-			if receiver_val > 0 && receiver_val < b.mod.values.len {
-				mut recv_typ_id := b.mod.values[receiver_val].typ
-				if recv_typ_id > 0 && recv_typ_id < b.mod.type_store.types.len {
-					recv_typ := b.mod.type_store.types[recv_typ_id]
-					if recv_typ.kind == .ptr_t && recv_typ.elem_type > 0
-						&& recv_typ.elem_type < b.mod.type_store.types.len
-						&& b.mod.type_store.types[recv_typ.elem_type].kind == .struct_t {
-						recv_typ_id = recv_typ.elem_type
-					}
-					if recv_typ_id > 0 && recv_typ_id < b.mod.type_store.types.len
-						&& b.mod.type_store.types[recv_typ_id].kind == .struct_t {
-						if recv_name := b.struct_name_from_type_id(recv_typ_id) {
-							candidate := b.resolve_receiver_method_name(recv_name, mangled_mname)
-							if candidate != '' {
-								name = candidate
-								resolved = true
-								if map_has_key_bool(b.flag_enum_names, recv_name)
-									&& mangled_mname in ['has', 'all'] {
-									flag_enum_receiver_type = recv_name
+			if node.lhs.lhs is ast.SelectorExpr {
+				if static_name := b.resolve_module_type_method_call_name(node.lhs.lhs,
+					mangled_mname)
+				{
+					name = static_name
+				}
+			}
+			if name == '' {
+				receiver_val = b.expr(node.lhs.lhs)
+				mut resolved := false
+				if receiver_val > 0 && receiver_val < b.mod.values.len {
+					mut recv_typ_id := b.mod.values[receiver_val].typ
+					if recv_typ_id > 0 && recv_typ_id < b.mod.type_store.types.len {
+						recv_typ := b.mod.type_store.types[recv_typ_id]
+						if recv_typ.kind == .ptr_t && recv_typ.elem_type > 0
+							&& recv_typ.elem_type < b.mod.type_store.types.len
+							&& b.mod.type_store.types[recv_typ.elem_type].kind == .struct_t {
+							recv_typ_id = recv_typ.elem_type
+						}
+						if recv_typ_id > 0 && recv_typ_id < b.mod.type_store.types.len
+							&& b.mod.type_store.types[recv_typ_id].kind == .struct_t {
+							if recv_name := b.struct_name_from_type_id(recv_typ_id) {
+								mut handled := false
+								if recv_name == 'array'
+									|| b.is_runtime_array_struct_type(recv_typ_id) {
+									if alias_method := b.resolve_array_alias_method_name(recv_typ_id,
+										mangled_mname)
+									{
+										name = alias_method
+										resolved = true
+										handled = true
+									}
+								}
+								if !handled {
+									candidate := b.resolve_receiver_method_name(recv_name,
+										mangled_mname)
+									if candidate != '' {
+										if recv_name == 'array' && node.lhs.lhs is ast.SelectorExpr {
+											// Defer base array method binding for selector receivers,
+											// so alias-specific method names can be resolved below.
+										} else {
+											name = candidate
+											resolved = true
+											if map_has_key_bool(b.flag_enum_names, recv_name)
+												&& mangled_mname in ['has', 'all'] {
+												flag_enum_receiver_type = recv_name
+											}
+										}
+									}
 								}
 							}
 						}
 					}
 				}
-			}
-			if !resolved {
-				inferred_type := b.infer_receiver_type(mangled_mname)
-				if inferred_type != '' {
-					name = '${inferred_type}__${mangled_mname}'
-					// Check if this is a flag enum method
-					if map_has_key_bool(b.flag_enum_names, inferred_type)
-						&& mangled_mname in ['has', 'all'] {
-						flag_enum_receiver_type = inferred_type
+				if !resolved && receiver_val > 0 && receiver_val < b.mod.values.len {
+					if alias_method := b.resolve_array_alias_method_name(b.mod.values[receiver_val].typ,
+						mangled_mname)
+					{
+						name = alias_method
+						resolved = true
 					}
-				} else {
-					name = mangled_mname
 				}
+				if !resolved {
+					if node.lhs.lhs is ast.SelectorExpr && node.lhs.lhs.lhs is ast.Ident {
+						owner_name := node.lhs.lhs.lhs.name
+						field_name := node.lhs.lhs.rhs.name
+						if owner_type := b.get_local_struct_type(owner_name) {
+							if alias_type := b.lookup_field_alias_type(owner_type, field_name) {
+								candidate := b.resolve_receiver_method_name(alias_type,
+									mangled_mname)
+								if candidate != '' {
+									name = candidate
+									resolved = true
+								} else {
+									fallback_name := b.receiver_method_symbol(alias_type,
+										mangled_mname)
+									if fallback_name != '' {
+										name = fallback_name
+										resolved = true
+									}
+								}
+							}
+						}
+					}
+				}
+				if !resolved {
+					alias_recv_name := b.enum_context_type_name(node.lhs.lhs)
+					if alias_recv_name != '' {
+						candidate := b.resolve_receiver_method_name(alias_recv_name, mangled_mname)
+						if candidate != '' {
+							name = candidate
+							resolved = true
+						} else {
+							short_alias := b.unqualified_type_name(alias_recv_name)
+							if short_alias != alias_recv_name {
+								short_candidate := b.resolve_receiver_method_name(short_alias,
+									mangled_mname)
+								if short_candidate != '' {
+									name = short_candidate
+									resolved = true
+								} else {
+									fallback_name := b.receiver_method_symbol(short_alias,
+										mangled_mname)
+									if fallback_name != '' {
+										name = fallback_name
+										resolved = true
+									}
+								}
+							}
+							if !resolved {
+								fallback_name := b.receiver_method_symbol(alias_recv_name,
+									mangled_mname)
+								if fallback_name != '' {
+									name = fallback_name
+									resolved = true
+								}
+							}
+						}
+					}
+				}
+				if !resolved {
+					inferred_type := b.infer_receiver_type(mangled_mname)
+					if inferred_type != '' {
+						name = '${inferred_type}__${mangled_mname}'
+						// Check if this is a flag enum method
+						if map_has_key_bool(b.flag_enum_names, inferred_type)
+							&& mangled_mname in ['has', 'all'] {
+							flag_enum_receiver_type = inferred_type
+						}
+					} else {
+						name = mangled_mname
+					}
+				}
+				is_method_call = true
 			}
-			is_method_call = true
 		}
 	}
 
