@@ -16,17 +16,17 @@ pub fn (p &Preferences) get_module_path(mod string, importing_file_path string) 
 	// TODO: is this the best order?
 	// vlib
 	vlib_path := os.join_path(p.vroot, 'vlib', mod_path)
-	if os.is_dir(vlib_path) {
+	if dir_exists(vlib_path) {
 		return vlib_path
 	}
 	// ~/.vmodules
 	vmodules_path := os.join_path(p.vmodules_path, mod_path)
-	if os.is_dir(vmodules_path) {
+	if dir_exists(vmodules_path) {
 		return vmodules_path
 	}
 	// relative to file importing it
 	relative_path := os.join_path(os.dir(importing_file_path), mod_path)
-	if os.is_dir(relative_path) {
+	if dir_exists(relative_path) {
 		return relative_path
 	}
 	panic('Preferences.get_module_path: cannot find module path for `${mod}`')

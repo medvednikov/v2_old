@@ -1127,6 +1127,7 @@ fn (mut g Gen) gen_instr(val_id int) {
 						}
 						// For indirect return, result is already written by callee to x8
 					} else {
+						g.canonicalize_narrow_int_result(0, g.mod.values[val_id].typ)
 						g.store_reg_to_val(0, val_id)
 					}
 				}
@@ -1172,6 +1173,7 @@ fn (mut g Gen) gen_instr(val_id int) {
 			}
 
 			if g.mod.type_store.types[g.mod.values[val_id].typ].kind != .void_t {
+				g.canonicalize_narrow_int_result(0, g.mod.values[val_id].typ)
 				g.store_reg_to_val(0, val_id)
 			}
 		}
@@ -1787,6 +1789,26 @@ fn (mut g Gen) load_call_arg_to_reg(reg int, val_id int, arg_idx int, instr mir.
 		return
 	}
 	g.load_val_to_reg(reg, val_id)
+}
+
+fn (mut g Gen) canonicalize_narrow_int_result(reg int, typ_id ssa.TypeID) {
+	if typ_id <= 0 || typ_id >= g.mod.type_store.types.len {
+		return
+	}
+	typ := g.mod.type_store.types[typ_id]
+	if typ.kind != .int_t || typ.width <= 0 || typ.width >= 64 {
+		return
+	}
+	shift := 64 - typ.width
+	mut shreg := 11
+	if reg == shreg {
+		shreg = 12
+	}
+	g.emit_mov_imm64(shreg, shift)
+	// Sign-extend from the declared width so callers do not observe
+	// undefined upper bits from sub-64-bit ABI returns.
+	g.emit(asm_lslv(Reg(reg), Reg(reg), Reg(shreg)))
+	g.emit(asm_asrv(Reg(reg), Reg(reg), Reg(shreg)))
 }
 
 fn (mut g Gen) load_struct_src_address_to_reg(reg int, val_id int, expected_struct_typ ssa.TypeID) {

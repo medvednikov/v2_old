@@ -775,6 +775,57 @@ fn (mut b Builder) new_func_ref_value(name string, typ TypeID) ValueID {
 }
 
 fn (mut b Builder) remap_missing_runtime_fn(name string) string {
+	// Module-qualified enum static calls can be emitted before symbol registration
+	// (e.g. token__Token__from_string_tinyv). Enum methods use `Type__method`
+	// symbols, so remap to that form proactively.
+	if name.contains('__') {
+		parts := name.split('__')
+		if parts.len >= 3 {
+			module_name := parts[0]
+			recv_name := parts[1]
+			method_tail := parts[2..].join('__')
+			if module_name != '' && recv_name != '' && method_tail != '' && recv_name.len > 0
+				&& recv_name[0] >= `A` && recv_name[0] <= `Z` {
+				short_candidate := '${recv_name}__${method_tail}'
+				full_candidate := '${module_name}__${recv_name}__${method_tail}'
+				if b.function_has_body(full_candidate)
+					|| map_has_key_type_id(b.func_ret_types, full_candidate) {
+					return full_candidate
+				}
+				if b.function_has_body(short_candidate)
+					|| map_has_key_type_id(b.func_ret_types, short_candidate) {
+					return short_candidate
+				}
+			}
+		}
+	}
+
+	if !b.function_has_body(name) {
+		parts := name.split('__')
+		if parts.len >= 3 {
+			receiver_and_method := parts[1..].join('__')
+			if receiver_and_method != '' {
+				if resolved := b.unique_symbol_with_suffix('__${receiver_and_method}') {
+					return resolved
+				}
+			}
+		} else if parts.len == 2 {
+			recv := parts[0]
+			method := parts[1]
+			if recv != '' && method != '' {
+				if resolved := b.unique_symbol_with_suffix('__${recv}__${method}') {
+					return resolved
+				}
+				if recv[0] >= `a` && recv[0] <= `z` {
+					capitalized_recv := recv[..1].to_upper() + recv[1..]
+					if resolved := b.unique_symbol_with_suffix('__${capitalized_recv}__${method}') {
+						return resolved
+					}
+				}
+			}
+		}
+	}
+
 	// Normalize common module/type-qualified callback names to the real runtime
 	// helpers that are generated in this build.
 	if name.starts_with('types__Array__') {
@@ -796,6 +847,9 @@ fn (mut b Builder) remap_missing_runtime_fn(name string) string {
 	if name == 'array__build' && b.find_function('builder__Builder__build') >= 0 {
 		return 'builder__Builder__build'
 	}
+	if name == 'array__go_back_to' && b.find_function('strings__Builder__go_back_to') >= 0 {
+		return 'strings__Builder__go_back_to'
+	}
 	if name == 'init_universe' && b.find_function('types__init_universe') >= 0 {
 		return 'types__init_universe'
 	}
@@ -806,10 +860,24 @@ fn (mut b Builder) remap_missing_runtime_fn(name string) string {
 		b.generate_str_stub(name)
 		return name
 	}
-	if name in ['time__Duration', 'ssa__TypeID', 'token__Pos', 'ast__Expr', 'ast__Type', 'types__Type', 'types__Scope', 'types__Type__get_return_type']
+	if name in ['time__Duration', 'ssa__TypeID', 'ssa__ValueID', 'token__Pos', 'ast__Expr', 'ast__Stmt', 'ast__Type', 'types__Type', 'types__Scope', 'types__Type__get_return_type']
 		&& b.find_function(name) < 0 {
 		b.generate_unary_passthrough_stub(name)
 		return name
+	}
+	if name == 'types__Object__type_name' && b.find_function('types__Type__name') >= 0 {
+		return 'types__Type__name'
+	}
+	if name == 'types__Array__bytes' && b.find_function('string__bytes') >= 0 {
+		return 'string__bytes'
+	}
+	if name == 'string__name' {
+		if b.find_function('types__String__name') >= 0 {
+			return 'types__String__name'
+		}
+		if b.find_function('types__NamedType__name') >= 0 {
+			return 'types__NamedType__name'
+		}
 	}
 
 	if name == 'array__push_noscan' && !map_has_key_type_id(b.func_ret_types, name) {
@@ -915,6 +983,35 @@ fn lowercase_receiver_segment(name string) string {
 		return '${module_name}__${recv_lower}__${method_rest}'
 	}
 	return '${recv_lower}__${method_rest}'
+}
+
+fn (b &Builder) unique_symbol_with_suffix(suffix string) ?string {
+	if suffix == '' {
+		return none
+	}
+	mut found := ''
+	for f in b.mod.funcs {
+		if f.name.ends_with(suffix) {
+			if found == '' {
+				found = f.name
+			} else if found != f.name {
+				return none
+			}
+		}
+	}
+	for name in b.func_ret_types.keys() {
+		if name.ends_with(suffix) {
+			if found == '' {
+				found = name
+			} else if found != name {
+				return none
+			}
+		}
+	}
+	if found != '' {
+		return found
+	}
+	return none
 }
 
 fn (b &Builder) function_has_body(name string) bool {
@@ -1038,7 +1135,63 @@ fn (b &Builder) resolve_receiver_method_name(recv_name string, mangled_method st
 			return candidate
 		}
 	}
+	// During single-pass SSA building, method calls can appear before the callee
+	// body is registered in `mod.funcs`. Prefer receiver-qualified declarations
+	// from tracked return types over global method-name inference.
+	seen = map[string]bool{}
+	for candidate in candidates {
+		if candidate == '' || map_has_key_bool(seen, candidate) {
+			continue
+		}
+		seen[candidate] = true
+		if map_has_key_type_id(b.func_ret_types, candidate) {
+			return candidate
+		}
+	}
+	// Deterministic fallback: keep the call tied to the known receiver type
+	// instead of inferring by method name alone (which can pick unrelated types
+	// for common names like `init`).
+	for candidate in candidates {
+		if candidate == '' {
+			continue
+		}
+		if !candidate.starts_with('builtin__') {
+			return candidate
+		}
+	}
+	for candidate in candidates {
+		if candidate != '' {
+			return candidate
+		}
+	}
 	return ''
+}
+
+fn (mut b Builder) resolve_receiver_method_from_expr(receiver_expr ast.Expr, mangled_method string) ?string {
+	if mangled_method == '' {
+		return none
+	}
+	if hinted_typ_id := b.expr_type_hint(receiver_expr) {
+		mut recv_typ_id := hinted_typ_id
+		if recv_typ_id > 0 && recv_typ_id < b.mod.type_store.types.len {
+			recv_typ := b.mod.type_store.types[recv_typ_id]
+			if recv_typ.kind == .ptr_t && recv_typ.elem_type > 0
+				&& recv_typ.elem_type < b.mod.type_store.types.len
+				&& b.mod.type_store.types[recv_typ.elem_type].kind == .struct_t {
+				recv_typ_id = recv_typ.elem_type
+			}
+			if recv_typ_id > 0 && recv_typ_id < b.mod.type_store.types.len
+				&& b.mod.type_store.types[recv_typ_id].kind == .struct_t {
+				if recv_name := b.struct_name_from_type_id(recv_typ_id) {
+					candidate := b.resolve_receiver_method_name(recv_name, mangled_method)
+					if candidate != '' {
+						return candidate
+					}
+				}
+			}
+		}
+	}
+	return none
 }
 
 fn (b &Builder) get_struct_type_id(name string) ?TypeID {
@@ -1073,6 +1226,22 @@ fn (b &Builder) get_struct_type_id(name string) ?TypeID {
 		}
 	}
 	return none
+}
+
+fn (mut b Builder) ensure_struct_placeholder(name string) TypeID {
+	if name == '' {
+		return b.mod.type_store.get_int(64)
+	}
+	if st := b.get_struct_type_id(name) {
+		return st
+	}
+	placeholder := b.mod.type_store.register(Type{
+		kind:        .struct_t
+		fields:      []TypeID{}
+		field_names: []string{}
+	})
+	b.register_struct_type_name(name, placeholder)
+	return placeholder
 }
 
 fn (b &Builder) struct_name_from_type_id(type_id TypeID) ?string {
@@ -1307,6 +1476,22 @@ fn (mut b Builder) option_like_data_value(val ValueID) ?ValueID {
 		return none
 	}
 	data_typ := wrapped_type.fields[data_idx]
+	if data_typ > 0 && data_typ < b.mod.type_store.types.len {
+		data_info := b.mod.type_store.types[data_typ]
+		if data_info.kind in [.struct_t, .array_t] {
+			wrapped_slot_t := b.mod.type_store.get_ptr(wrapped_typ)
+			wrapped_slot := b.mod.add_instr(.alloca, b.cur_block, wrapped_slot_t, [])
+			b.mod.add_instr(.store, b.cur_block, 0, [wrapped_val, wrapped_slot])
+			data_ptr_t := b.mod.type_store.get_ptr(data_typ)
+			data_idx_val64 := b.mod.add_value_node(.constant, b.mod.type_store.get_int(64),
+				data_idx.str(), 0)
+			data_ptr := b.mod.add_instr(.get_element_ptr, b.cur_block, data_ptr_t, [
+				wrapped_slot,
+				data_idx_val64,
+			])
+			return b.mod.add_instr(.load, b.cur_block, data_typ, [data_ptr])
+		}
+	}
 	idx_val := b.mod.add_value_node(.constant, b.mod.type_store.get_int(32), data_idx.str(),
 		0)
 	return b.mod.add_instr(.extractvalue, b.cur_block, data_typ, [wrapped_val, idx_val])
@@ -1469,6 +1654,26 @@ fn (b &Builder) is_option_like_type_id(type_id TypeID) bool {
 	return has_state && has_data
 }
 
+fn (b &Builder) is_interface_layout_type_id(type_id TypeID) bool {
+	if type_id <= 0 || type_id >= b.mod.type_store.types.len {
+		return false
+	}
+	t := b.mod.type_store.types[type_id]
+	if t.kind != .struct_t || t.field_names.len < 2 {
+		return false
+	}
+	mut has_object := false
+	mut has_type_id := false
+	for field_name in t.field_names {
+		if field_name == '_object' {
+			has_object = true
+		} else if field_name == '_type_id' {
+			has_type_id = true
+		}
+	}
+	return has_object && has_type_id
+}
+
 fn canonical_transformed_field_name(name string) string {
 	if name.starts_with('f_') && name.len > 2 {
 		rest := name[2..]
@@ -1481,6 +1686,135 @@ fn canonical_transformed_field_name(name string) string {
 		}
 	}
 	return name
+}
+
+fn known_c_numeric_constant(name string) ?i64 {
+	match name {
+		'SEEK_SET' {
+			return i64(0)
+		}
+		'SEEK_CUR' {
+			return i64(1)
+		}
+		'SEEK_END' {
+			return i64(2)
+		}
+		'EOF' {
+			return i64(-1)
+		}
+		'WNOHANG' {
+			return i64(1)
+		}
+		// POSIX file open flags used in vlib/os. Keep platform-specific values.
+		'O_RDONLY' {
+			return i64(0)
+		}
+		'O_WRONLY' {
+			return i64(1)
+		}
+		'O_RDWR' {
+			return i64(2)
+		}
+		'O_CREAT' {
+			$if macos {
+				return i64(0x200)
+			} $else {
+				return i64(0x40)
+			}
+		}
+		'O_EXCL' {
+			$if macos {
+				return i64(0x800)
+			} $else {
+				return i64(0x80)
+			}
+		}
+		'O_NOCTTY' {
+			$if macos {
+				return i64(0x20000)
+			} $else {
+				return i64(0x100)
+			}
+		}
+		'O_TRUNC' {
+			$if macos {
+				return i64(0x400)
+			} $else {
+				return i64(0x200)
+			}
+		}
+		'O_APPEND' {
+			return i64(0x8)
+		}
+		'O_NONBLOCK' {
+			$if macos {
+				return i64(0x4)
+			} $else {
+				return i64(0x800)
+			}
+		}
+		'O_SYNC' {
+			$if macos {
+				return i64(0x80)
+			} $else {
+				return i64(0x101000)
+			}
+		}
+		// Common Unix stat mode bits.
+		'S_IFMT' {
+			return i64(0xF000)
+		}
+		'S_IFREG' {
+			return i64(0x8000)
+		}
+		'S_IFDIR' {
+			return i64(0x4000)
+		}
+		'S_IFCHR' {
+			return i64(0x2000)
+		}
+		'S_IFBLK' {
+			return i64(0x6000)
+		}
+		'S_IFIFO' {
+			return i64(0x1000)
+		}
+		'S_IFLNK' {
+			return i64(0xA000)
+		}
+		'S_IFSOCK' {
+			return i64(0xC000)
+		}
+		'S_IRUSR' {
+			return i64(0x100)
+		}
+		'S_IWUSR' {
+			return i64(0x80)
+		}
+		'S_IXUSR' {
+			return i64(0x40)
+		}
+		'S_IRGRP' {
+			return i64(0x20)
+		}
+		'S_IWGRP' {
+			return i64(0x10)
+		}
+		'S_IXGRP' {
+			return i64(0x8)
+		}
+		'S_IROTH' {
+			return i64(0x4)
+		}
+		'S_IWOTH' {
+			return i64(0x2)
+		}
+		'S_IXOTH' {
+			return i64(0x1)
+		}
+		else {}
+	}
+	return none
 }
 
 fn (b &Builder) field_index_by_name(type_id TypeID, field_name string) int {
@@ -1499,12 +1833,182 @@ fn (b &Builder) field_index_by_name(type_id TypeID, field_name string) int {
 			|| canonical_name == trimmed_field_name {
 			return i
 		}
-		if name.ends_with(field_name)
-			|| (trimmed_field_name != field_name && name.ends_with(trimmed_field_name)) {
-			return i
-		}
 	}
 	return -1
+}
+
+fn (b &Builder) is_wrapper_data_compatible_type(source_type TypeID, target_type TypeID) bool {
+	if source_type <= 0 || target_type <= 0 {
+		return false
+	}
+	if source_type == target_type {
+		return true
+	}
+	if source_type >= b.mod.type_store.types.len || target_type >= b.mod.type_store.types.len {
+		return false
+	}
+	source_info := b.mod.type_store.types[source_type]
+	target_info := b.mod.type_store.types[target_type]
+	if source_info.kind == .int_t && target_info.kind == .int_t {
+		return true
+	}
+	if source_info.kind == .float_t && target_info.kind in [.float_t, .int_t] {
+		return true
+	}
+	if source_info.kind == .int_t && target_info.kind == .float_t {
+		return true
+	}
+	if source_info.kind == .ptr_t && target_info.kind == .ptr_t {
+		return true
+	}
+	if source_info.kind == .ptr_t && target_info.kind == .struct_t
+		&& source_info.elem_type == target_type {
+		return true
+	}
+	if source_info.kind == .struct_t && target_info.kind == .ptr_t
+		&& target_info.elem_type == source_type {
+		return true
+	}
+	if source_info.kind == .int_t && target_info.kind == .ptr_t {
+		return true
+	}
+	return false
+}
+
+fn (b &Builder) interface_name_for_type_id(type_id TypeID) ?string {
+	if type_id <= 0 || type_id >= b.mod.type_store.types.len {
+		return none
+	}
+	for iface_name, _ in b.interface_names {
+		if iface_tid := b.get_struct_type_id(iface_name) {
+			if iface_tid == type_id {
+				return iface_name
+			}
+		}
+	}
+	return none
+}
+
+fn (b &Builder) interface_methods_for_name(iface_name string) []string {
+	if methods := b.interface_meths[iface_name] {
+		return methods.clone()
+	}
+	if iface_name.contains('__') {
+		short_name := iface_name.all_after_last('__')
+		if methods := b.interface_meths[short_name] {
+			return methods.clone()
+		}
+	}
+	for name, methods in b.interface_meths {
+		if name.contains('__') && name.all_after_last('__') == iface_name {
+			return methods.clone()
+		}
+	}
+	return []string{}
+}
+
+fn (mut b Builder) box_value_as_interface(iface_type TypeID, val ValueID) ValueID {
+	if iface_type <= 0 || iface_type >= b.mod.type_store.types.len {
+		return val
+	}
+	if val <= 0 || val >= b.mod.values.len {
+		return val
+	}
+	if b.mod.values[val].typ == iface_type {
+		return val
+	}
+	iface_name := b.interface_name_for_type_id(iface_type) or { return val }
+	iface_info := b.mod.type_store.types[iface_type]
+	i64_t := b.mod.type_store.get_int(64)
+	i32_t := b.mod.type_store.get_int(32)
+	mut iface_val := b.mod.add_value_node(.constant, iface_type, 'undef', 0)
+
+	val_typ_id := b.mod.values[val].typ
+	mut concrete_type_id := TypeID(0)
+	mut object_ptr := ValueID(0)
+	if val_typ_id > 0 && val_typ_id < b.mod.type_store.types.len {
+		val_typ := b.mod.type_store.types[val_typ_id]
+		if val_typ.kind == .ptr_t {
+			object_ptr = val
+			concrete_type_id = val_typ.elem_type
+		} else {
+			val_ptr_t := b.mod.type_store.get_ptr(val_typ_id)
+			tmp_ptr := b.mod.add_instr(.alloca, b.cur_block, val_ptr_t, [])
+			b.mod.add_instr(.store, b.cur_block, 0, [val, tmp_ptr])
+			object_ptr = tmp_ptr
+			concrete_type_id = val_typ_id
+		}
+	}
+
+	object_idx := b.field_index_by_name(iface_type, '_object')
+	if object_ptr != 0 && object_idx >= 0 && object_idx < iface_info.fields.len {
+		object_field_t := iface_info.fields[object_idx]
+		mut coerced_object := object_ptr
+		if object_ptr > 0 && object_ptr < b.mod.values.len
+			&& b.mod.values[object_ptr].typ != object_field_t {
+			coerced_object = b.coerce_value_to_type(object_ptr, object_field_t)
+		}
+		object_idx_val := b.mod.add_value_node(.constant, i32_t, object_idx.str(), 0)
+		iface_val = b.mod.add_instr(.insertvalue, b.cur_block, iface_type, [iface_val, coerced_object,
+			object_idx_val])
+	}
+
+	if concrete_type_id > 0 && concrete_type_id < b.mod.type_store.types.len {
+		concrete_info := b.mod.type_store.types[concrete_type_id]
+		if concrete_info.kind == .ptr_t {
+			concrete_type_id = concrete_info.elem_type
+		}
+	}
+
+	type_idx := b.field_index_by_name(iface_type, '_type_id')
+	if type_idx >= 0 && type_idx < iface_info.fields.len {
+		type_const := b.mod.add_value_node(.constant, i64_t, concrete_type_id.str(), 0)
+		type_idx_val := b.mod.add_value_node(.constant, i32_t, type_idx.str(), 0)
+		iface_val = b.mod.add_instr(.insertvalue, b.cur_block, iface_type, [iface_val, type_const,
+			type_idx_val])
+	}
+
+	concrete_name := b.struct_name_from_type_id(concrete_type_id) or { '' }
+	methods := b.interface_methods_for_name(iface_name)
+	for method_name in methods {
+		method_idx := b.field_index_by_name(iface_type, method_name)
+		if method_idx < 0 || method_idx >= iface_info.fields.len {
+			continue
+		}
+		if concrete_name == '' {
+			continue
+		}
+		fn_name := b.resolve_method_fn_name(concrete_name, method_name)
+		if fn_name == '' {
+			continue
+		}
+		method_field_t := iface_info.fields[method_idx]
+		method_idx_val := b.mod.add_value_node(.constant, i32_t, method_idx.str(), 0)
+		fn_val := b.new_func_ref_value(fn_name, method_field_t)
+		iface_val = b.mod.add_instr(.insertvalue, b.cur_block, iface_type, [iface_val, fn_val,
+			method_idx_val])
+	}
+
+	return iface_val
+}
+
+fn (mut b Builder) coerce_error_value_to_field_type(err_val ValueID, err_field_type TypeID) ValueID {
+	if err_val <= 0 || err_val >= b.mod.values.len {
+		return err_val
+	}
+	if err_field_type <= 0 || err_field_type >= b.mod.type_store.types.len {
+		return err_val
+	}
+	if b.mod.values[err_val].typ == err_field_type {
+		return err_val
+	}
+	if _ := b.interface_name_for_type_id(err_field_type) {
+		boxed := b.box_value_as_interface(err_field_type, err_val)
+		if boxed > 0 && boxed < b.mod.values.len && b.mod.values[boxed].typ == err_field_type {
+			return boxed
+		}
+	}
+	return b.coerce_value_to_type(err_val, err_field_type)
 }
 
 fn (mut b Builder) coerce_value_to_type(val ValueID, target_type TypeID) ValueID {
@@ -1523,6 +2027,14 @@ fn (mut b Builder) coerce_value_to_type(val ValueID, target_type TypeID) ValueID
 	}
 	target_info := b.mod.type_store.types[target_type]
 	val_info := b.mod.type_store.types[val_type]
+	if target_info.kind == .struct_t {
+		if _ := b.interface_name_for_type_id(target_type) {
+			boxed := b.box_value_as_interface(target_type, val)
+			if boxed > 0 && boxed < b.mod.values.len && b.mod.values[boxed].typ == target_type {
+				return boxed
+			}
+		}
+	}
 	if target_info.kind == .int_t && b.is_string_like_type_id(val_type) && val_info.kind != .ptr_t {
 		i64_t := b.mod.type_store.get_int(64)
 		i8_t := b.mod.type_store.get_int(8)
@@ -1704,7 +2216,7 @@ fn (mut b Builder) wrap_option_like_value(wrapper_type TypeID, state int, data_v
 		data_idx := b.field_index_by_name(wrapper_type, 'data')
 		if data_idx >= 0 && data_val != 0 {
 			data_field_type := b.mod.type_store.types[wrapper_type].fields[data_idx]
-			coerced_data := b.coerce_value_to_type(data_val, data_field_type)
+			coerced_data := b.coerce_merge_value_to_type(data_val, data_field_type)
 			data_idx_val := b.mod.add_value_node(.constant, b.mod.type_store.get_int(32),
 				data_idx.str(), 0)
 			wrapped = b.mod.add_instr(.insertvalue, b.cur_block, wrapper_type, [
@@ -2922,12 +3434,34 @@ fn (mut b Builder) ast_type_to_ssa(typ ast.Expr) TypeID {
 							return map_t
 						}
 					}
+					if map_has_key_bool(b.enum_names, typ.name)
+						|| map_has_key_bool(b.enum_names, typ.name.to_lower()) {
+						return b.mod.type_store.get_int(64)
+					}
+					if typ_obj := b.lookup_type_in_scope(typ.name, b.cur_module) {
+						match typ_obj {
+							types.Enum {
+								return b.mod.type_store.get_int(64)
+							}
+							types.Alias {
+								return b.type_to_ssa(typ_obj.base_type)
+							}
+							types.Struct {
+								if struct_t := b.get_struct_type_id(typ_obj.name) {
+									return struct_t
+								}
+							}
+							else {}
+						}
+					}
 					// Check if it's a struct type
 					if struct_t := b.get_struct_type_id(typ.name) {
 						return struct_t
 					}
-					// Default to i64 for unknown types
-					return b.mod.type_store.get_int(64)
+					// Forward references can appear before their struct declaration
+					// (especially across files/modules). Keep a stable placeholder
+					// type id so fields can be resolved later in-place.
+					return b.ensure_struct_placeholder(typ.name)
 				}
 			}
 		}
@@ -2940,6 +3474,12 @@ fn (mut b Builder) ast_type_to_ssa(typ ast.Expr) TypeID {
 				if map_has_key_bool(b.enum_names, qualified_name) {
 					return b.mod.type_store.get_int(64)
 				}
+				if typ_obj := b.lookup_type_in_scope(typ.rhs.name, typ.lhs.name) {
+					if typ_obj is types.Enum {
+						return b.mod.type_store.get_int(64)
+					}
+				}
+				return b.ensure_struct_placeholder(qualified_name)
 			}
 			if struct_t := b.get_struct_type_id(typ.rhs.name) {
 				return struct_t
@@ -2947,7 +3487,7 @@ fn (mut b Builder) ast_type_to_ssa(typ ast.Expr) TypeID {
 			if map_has_key_bool(b.enum_names, typ.rhs.name) {
 				return b.mod.type_store.get_int(64)
 			}
-			return b.mod.type_store.get_int(64)
+			return b.ensure_struct_placeholder(typ.rhs.name)
 		}
 		ast.PrefixExpr {
 			// Pointer type like &T
@@ -3214,8 +3754,9 @@ pub fn (mut b Builder) build_fn_signatures(file ast.File) {
 			// Map params with proper types
 			mut param_types := []TypeID{}
 
-			// For methods, add receiver as first parameter.
-			if stmt.is_method {
+			// For instance methods, add receiver as first parameter.
+			// Static methods (`Type.method`) do not receive an implicit `self`.
+			if stmt.is_method && !stmt.is_static {
 				mut receiver_type := i64_t
 				if stmt.receiver.typ is ast.Ident {
 					if struct_t := b.get_struct_type_id(stmt.receiver.typ.name) {
@@ -4126,6 +4667,20 @@ fn (b &Builder) resolve_module_type_method_call_name(receiver ast.SelectorExpr, 
 			return candidate
 		}
 	}
+	if typ := b.lookup_type_in_scope(short_type_name, module_name) {
+		if typ is types.Enum {
+			return '${short_type_name}__${method_name}'
+		}
+	}
+	// Enum static methods are emitted as `Type__method` symbols (without module
+	// prefix), e.g. `Token__from_string_tinyv`. Calls can be seen before the
+	// method body is registered, so prefer the enum symbol form proactively.
+	if map_has_key_bool(b.enum_names, short_type_name) {
+		return '${short_type_name}__${method_name}'
+	}
+	if map_has_key_bool(b.enum_names, short_type_name.to_lower()) {
+		return '${short_type_name.to_lower()}__${method_name}'
+	}
 	if module_name != 'C' && module_name != 'builtin' {
 		return '${module_name}__${short_type_name}__${method_name}'
 	}
@@ -4630,9 +5185,10 @@ fn (mut b Builder) build_fn(decl ast.FnDecl, fn_id int) {
 	// Define Arguments
 	i32_t := b.mod.type_store.get_int(64)
 
-	// Handle method receiver as first parameter
-	// Note: receivers are always passed as pointers internally
-	if decl.is_method {
+	// Handle instance method receiver as first parameter.
+	// Note: receivers are always passed as pointers internally.
+	// Static methods (`Type.method`) do not receive an implicit receiver.
+	if decl.is_method && !decl.is_static {
 		receiver := decl.receiver
 		mut receiver_type := i32_t
 		mut struct_type_name := ''
@@ -5500,6 +6056,13 @@ fn (mut b Builder) stmt(node ast.Stmt) {
 							} else {
 								TypeID(0)
 							}
+							data_idx := b.field_index_by_name(declared_ret_type, 'data')
+							data_field_type := if data_idx >= 0
+								&& data_idx < b.mod.type_store.types[declared_ret_type].fields.len {
+								b.mod.type_store.types[declared_ret_type].fields[data_idx]
+							} else {
+								TypeID(0)
+							}
 							err_idx := b.field_index_by_name(declared_ret_type, 'err')
 							err_field_type := if err_idx >= 0
 								&& err_idx < b.mod.type_store.types[declared_ret_type].fields.len {
@@ -5507,17 +6070,43 @@ fn (mut b Builder) stmt(node ast.Stmt) {
 							} else {
 								TypeID(0)
 							}
+							mut is_data_ret := false
+							if ret_val_type > 0 && data_field_type > 0 {
+								is_data_ret = b.is_wrapper_data_compatible_type(ret_val_type,
+									data_field_type)
+							}
 							mut is_error_ret := false
-							if ret_val_type > 0 && err_field_type > 0
-								&& ret_val_type == err_field_type {
+							if ret_val_type > 0 && err_field_type > 0 && !is_data_ret {
+								if ret_val_type == err_field_type {
+									is_error_ret = true
+								} else {
+									coerced_err := b.coerce_error_value_to_field_type(ret_val,
+										err_field_type)
+									if coerced_err > 0 && coerced_err < b.mod.values.len
+										&& b.mod.values[coerced_err].typ == err_field_type {
+										ret_val = coerced_err
+										is_error_ret = true
+									}
+								}
+							}
+							if !is_data_ret && !is_error_ret && ret_val_type > 0 && !is_none_ret {
 								is_error_ret = true
 							}
 							if is_none_ret {
 								ret_val = b.wrap_option_like_value(declared_ret_type,
 									1, 0, 0)
 							} else if is_error_ret {
+								mut wrapped_err := ret_val
+								if err_field_type > 0 {
+									wrapped_err = b.coerce_error_value_to_field_type(ret_val,
+										err_field_type)
+									if wrapped_err <= 0 || wrapped_err >= b.mod.values.len
+										|| b.mod.values[wrapped_err].typ != err_field_type {
+										wrapped_err = 0
+									}
+								}
 								ret_val = b.wrap_option_like_value(declared_ret_type,
-									1, 0, ret_val)
+									1, 0, wrapped_err)
 							} else {
 								ret_val = b.wrap_option_like_value(declared_ret_type,
 									0, ret_val, 0)
@@ -5694,7 +6283,29 @@ fn (mut b Builder) stmt(node ast.Stmt) {
 				field_names: field_names
 				width:       0
 			}
-			type_id := b.mod.type_store.register(t)
+			mut type_id := TypeID(0)
+			qualified_name := if node.name.contains('__') || b.cur_module == ''
+				|| b.cur_module == 'main' {
+				node.name
+			} else {
+				'${b.cur_module}__${node.name}'
+			}
+			for candidate in [qualified_name, node.name] {
+				if existing := map_get_type_id(b.struct_types, candidate) {
+					if existing > 0 && existing < b.mod.type_store.types.len {
+						existing_t := b.mod.type_store.types[existing]
+						if existing_t.kind == .struct_t && existing_t.fields.len == 0 {
+							type_id = existing
+							break
+						}
+					}
+				}
+			}
+			if type_id == 0 {
+				type_id = b.mod.type_store.register(t)
+			} else {
+				b.mod.type_store.types[type_id] = t
+			}
 			// Register struct name for type lookup.
 			b.register_struct_type_name(node.name, type_id)
 		}
@@ -6380,6 +6991,18 @@ fn (mut b Builder) expr_init(node ast.InitExpr) ValueID {
 		if st := b.get_struct_type_id(node.typ.name) {
 			struct_t = st
 		}
+	} else if node.typ is ast.SelectorExpr {
+		if node.typ.lhs is ast.Ident {
+			qualified_name := '${node.typ.lhs.name}__${node.typ.rhs.name}'
+			if st := b.get_struct_type_id(qualified_name) {
+				struct_t = st
+			}
+		}
+		if struct_t == 0 {
+			if st := b.get_struct_type_id(node.typ.rhs.name) {
+				struct_t = st
+			}
+		}
 	}
 
 	// Fallback: search for first struct type (for backwards compatibility)
@@ -6473,6 +7096,12 @@ fn (mut b Builder) expr_init(node ast.InitExpr) ValueID {
 }
 
 fn (mut b Builder) expr_selector(node ast.SelectorExpr) ValueID {
+	if node.lhs is ast.Ident && node.lhs.name == 'C' {
+		if cnum := known_c_numeric_constant(node.rhs.name) {
+			i64_t := b.mod.type_store.get_int(64)
+			return b.mod.add_value_node(.constant, i64_t, cnum.str(), 0)
+		}
+	}
 	if node.rhs.name == 'len' && node.lhs is ast.Ident {
 		if ptr := b.get_var_ptr(node.lhs.name) {
 			if ptr > 0 && ptr < b.mod.values.len {
@@ -6499,13 +7128,118 @@ fn (mut b Builder) expr_selector(node ast.SelectorExpr) ValueID {
 			}
 		}
 	}
-	// Load value from field
-	ptr := b.addr(ast.Expr(node))
-	// Get the actual field type from the pointer type
-	ptr_val := b.mod.values[ptr]
-	ptr_typ := b.mod.type_store.types[ptr_val.typ]
-	field_typ := ptr_typ.elem_type // Dereference the pointer type to get field type
-	return b.mod.add_instr(.load, b.cur_block, field_typ, [ptr])
+	// Prefer address-based lowering only for genuinely addressable bases.
+	// Call results and other temporaries must use extractvalue fallback below.
+	if b.is_selector_base_addressable(node.lhs) {
+		ptr := b.addr(ast.Expr(node))
+		if ptr > 0 && ptr < b.mod.values.len {
+			ptr_typ_id := b.mod.values[ptr].typ
+			if ptr_typ_id > 0 && ptr_typ_id < b.mod.type_store.types.len {
+				ptr_typ := b.mod.type_store.types[ptr_typ_id]
+				if ptr_typ.kind == .ptr_t && ptr_typ.elem_type > 0 {
+					field_typ := ptr_typ.elem_type
+					return b.mod.add_instr(.load, b.cur_block, field_typ, [ptr])
+				}
+			}
+		}
+	}
+
+	// Fallback for non-addressable selectors like `(call_expr).data` / `.len`.
+	// Materialize the base value and extract the field directly.
+	lhs_val := b.expr(node.lhs)
+	if lhs_val <= 0 || lhs_val >= b.mod.values.len {
+		return b.mod.add_value_node(.constant, b.mod.type_store.get_int(64), '0', 0)
+	}
+	lhs_typ_id := b.mod.values[lhs_val].typ
+	if lhs_typ_id <= 0 || lhs_typ_id >= b.mod.type_store.types.len {
+		return b.mod.add_value_node(.constant, b.mod.type_store.get_int(64), '0', 0)
+	}
+
+	mut struct_typ_id := lhs_typ_id
+	mut struct_val := lhs_val
+	lhs_typ := b.mod.type_store.types[lhs_typ_id]
+	if lhs_typ.kind == .ptr_t {
+		if lhs_typ.elem_type <= 0 || lhs_typ.elem_type >= b.mod.type_store.types.len {
+			return b.mod.add_value_node(.constant, b.mod.type_store.get_int(64), '0',
+				0)
+		}
+		elem_typ := b.mod.type_store.types[lhs_typ.elem_type]
+		if elem_typ.kind != .struct_t {
+			return b.mod.add_value_node(.constant, b.mod.type_store.get_int(64), '0',
+				0)
+		}
+		struct_typ_id = lhs_typ.elem_type
+		struct_val = b.mod.add_instr(.load, b.cur_block, struct_typ_id, [lhs_val])
+	} else if lhs_typ.kind != .struct_t {
+		return b.mod.add_value_node(.constant, b.mod.type_store.get_int(64), '0', 0)
+	}
+
+	mut field_name := node.rhs.name
+	if field_name == 'tag' {
+		field_name = '_tag'
+	}
+	if field_name == 'data' && b.field_index_by_name(struct_typ_id, '_data') >= 0 {
+		field_name = '_data'
+	}
+	field_idx := b.field_index_by_name(struct_typ_id, field_name)
+	if field_idx < 0 {
+		return b.mod.add_value_node(.constant, b.mod.type_store.get_int(64), '0', 0)
+	}
+
+	struct_typ := b.mod.type_store.types[struct_typ_id]
+	field_typ := if field_idx < struct_typ.fields.len {
+		struct_typ.fields[field_idx]
+	} else {
+		b.mod.type_store.get_int(64)
+	}
+	if field_typ > 0 && field_typ < b.mod.type_store.types.len {
+		field_info := b.mod.type_store.types[field_typ]
+		if field_info.kind in [.struct_t, .array_t] {
+			// Backends can represent aggregate values indirectly; materialize
+			// call-result selectors via addressable storage to keep field loads stable.
+			struct_slot_t := b.mod.type_store.get_ptr(struct_typ_id)
+			struct_slot := b.mod.add_instr(.alloca, b.cur_block, struct_slot_t, [])
+			b.mod.add_instr(.store, b.cur_block, 0, [struct_val, struct_slot])
+			field_ptr_t := b.mod.type_store.get_ptr(field_typ)
+			field_idx_val64 := b.mod.add_value_node(.constant, b.mod.type_store.get_int(64),
+				field_idx.str(), 0)
+			field_ptr := b.mod.add_instr(.get_element_ptr, b.cur_block, field_ptr_t, [
+				struct_slot,
+				field_idx_val64,
+			])
+			return b.mod.add_instr(.load, b.cur_block, field_typ, [field_ptr])
+		}
+	}
+	idx_val := b.mod.add_value_node(.constant, b.mod.type_store.get_int(32), field_idx.str(),
+		0)
+	return b.mod.add_instr(.extractvalue, b.cur_block, field_typ, [struct_val, idx_val])
+}
+
+fn (b &Builder) is_selector_base_addressable(expr ast.Expr) bool {
+	match expr {
+		ast.Ident {
+			return true
+		}
+		ast.SelectorExpr {
+			return b.is_selector_base_addressable(expr.lhs)
+		}
+		ast.IndexExpr {
+			return b.is_selector_base_addressable(expr.lhs)
+		}
+		ast.PrefixExpr {
+			// Dereference (`*p`) yields an l-value.
+			return expr.op == .mul
+		}
+		ast.ParenExpr {
+			return b.is_selector_base_addressable(expr.expr)
+		}
+		ast.ModifierExpr {
+			return b.is_selector_base_addressable(expr.expr)
+		}
+		else {
+			return false
+		}
+	}
 }
 
 fn (mut b Builder) expr_index(node ast.IndexExpr) ValueID {
@@ -6839,6 +7573,9 @@ fn (mut b Builder) expr_infix_is_check(node ast.InfixExpr, bool_t TypeID) ValueI
 	mut sum_type := TypeID(0)
 	mut sum_ptr := ValueID(0)
 	mut sum_val := ValueID(0)
+	mut iface_type := TypeID(0)
+	mut iface_ptr := ValueID(0)
+	mut iface_val := ValueID(0)
 
 	lhs_info := b.mod.type_store.types[lhs_typ]
 	if lhs_info.kind == .ptr_t {
@@ -6848,6 +7585,9 @@ fn (mut b Builder) expr_infix_is_check(node ast.InfixExpr, bool_t TypeID) ValueI
 			if elem_info.kind == .struct_t && b.is_sum_type_id(elem_type) {
 				sum_type = elem_type
 				sum_ptr = lhs_val
+			} else if elem_info.kind == .struct_t && b.is_interface_layout_type_id(elem_type) {
+				iface_type = elem_type
+				iface_ptr = lhs_val
 			} else if elem_info.kind == .ptr_t {
 				pointee_type := elem_info.elem_type
 				if pointee_type > 0 && pointee_type < b.mod.type_store.types.len
@@ -6855,12 +7595,62 @@ fn (mut b Builder) expr_infix_is_check(node ast.InfixExpr, bool_t TypeID) ValueI
 					&& b.is_sum_type_id(pointee_type) {
 					sum_type = pointee_type
 					sum_ptr = b.mod.add_instr(.load, b.cur_block, elem_type, [lhs_val])
+				} else if pointee_type > 0 && pointee_type < b.mod.type_store.types.len
+					&& b.mod.type_store.types[pointee_type].kind == .struct_t
+					&& b.is_interface_layout_type_id(pointee_type) {
+					iface_type = pointee_type
+					iface_ptr = b.mod.add_instr(.load, b.cur_block, elem_type, [
+						lhs_val,
+					])
 				}
 			}
 		}
 	} else if lhs_info.kind == .struct_t && b.is_sum_type_id(lhs_typ) {
 		sum_type = lhs_typ
 		sum_val = lhs_val
+	} else if lhs_info.kind == .struct_t && b.is_interface_layout_type_id(lhs_typ) {
+		iface_type = lhs_typ
+		iface_val = lhs_val
+	}
+
+	if iface_type != 0 {
+		type_idx := b.field_index_by_name(iface_type, '_type_id')
+		if type_idx < 0 {
+			return default_val
+		}
+		mut target_type := b.ast_type_to_ssa(node.rhs)
+		if target_type > 0 && target_type < b.mod.type_store.types.len {
+			target_info := b.mod.type_store.types[target_type]
+			if target_info.kind == .ptr_t && target_info.elem_type > 0 {
+				target_type = target_info.elem_type
+			}
+		}
+		if target_type <= 0 {
+			return default_val
+		}
+		i64_t := b.mod.type_store.get_int(64)
+		mut type_id_val := ValueID(0)
+		if iface_ptr != 0 {
+			type_ptr_t := b.mod.type_store.get_ptr(i64_t)
+			type_idx_val := b.mod.add_value_node(.constant, i64_t, type_idx.str(), 0)
+			type_ptr := b.mod.add_instr(.get_element_ptr, b.cur_block, type_ptr_t, [
+				iface_ptr,
+				type_idx_val,
+			])
+			type_id_val = b.mod.add_instr(.load, b.cur_block, i64_t, [type_ptr])
+		} else if iface_val != 0 {
+			type_idx_val := b.mod.add_value_node(.constant, b.mod.type_store.get_int(32),
+				type_idx.str(), 0)
+			type_id_val = b.mod.add_instr(.extractvalue, b.cur_block, i64_t, [
+				iface_val,
+				type_idx_val,
+			])
+		} else {
+			return default_val
+		}
+		target_const := b.mod.add_value_node(.constant, i64_t, target_type.str(), 0)
+		op := if node.op == .not_is { OpCode.ne } else { OpCode.eq }
+		return b.mod.add_instr(op, b.cur_block, bool_t, [type_id_val, target_const])
 	}
 
 	if sum_type == 0 {
@@ -8201,6 +8991,12 @@ fn (mut b Builder) expr_call(node ast.CallExpr) ValueID {
 				}
 			}
 			if !resolved {
+				if hinted_candidate := b.resolve_receiver_method_from_expr(lhs.lhs, mangled_mname) {
+					name = hinted_candidate
+					resolved = true
+				}
+			}
+			if !resolved {
 				inferred_type := b.infer_receiver_type(mangled_mname)
 				if inferred_type != '' {
 					name = '${inferred_type}__${mangled_mname}'
@@ -8864,6 +9660,14 @@ fn (mut b Builder) expr_call_or_cast(node ast.CallOrCastExpr) ValueID {
 							}
 						}
 					}
+				}
+			}
+			if !resolved {
+				if hinted_candidate := b.resolve_receiver_method_from_expr(node.lhs.lhs,
+					mangled_mname)
+				{
+					name = hinted_candidate
+					resolved = true
 				}
 			}
 			if !resolved {
@@ -9990,13 +10794,7 @@ fn (mut b Builder) addr(node ast.Expr) ValueID {
 			if rhs_name == 'error' && 'err' in val_typ.field_names {
 				rhs_name = 'err'
 			}
-			mut idx := -1
-			for i, name in val_typ.field_names {
-				if name == rhs_name {
-					idx = i
-					break
-				}
-			}
+			mut idx := b.field_index_by_name(val_typ_id, rhs_name)
 			is_array_like := val_typ.fields.len >= 6
 				&& ('data' in val_typ.field_names || 'f_0_data' in val_typ.field_names)
 				&& ('len' in val_typ.field_names || 'f_2_len' in val_typ.field_names)
@@ -10049,8 +10847,9 @@ fn (mut b Builder) addr(node ast.Expr) ValueID {
 						else { -1 }
 					}
 				}
-				if idx == -1 {
-					// Legacy generic fallback.
+				if idx == -1 && val_typ.fields.len == 0 {
+					// Last-resort fallback for partially known layouts only.
+					// Never guess field indexes when we have a concrete struct layout.
 					idx = 0
 					if node.rhs.name == 'y' || node.rhs.name == 'b' || node.rhs.name == 'len' {
 						idx = 1
@@ -10060,8 +10859,11 @@ fn (mut b Builder) addr(node ast.Expr) ValueID {
 				}
 			}
 
+			if idx < 0 {
+				return 0
+			}
 			// Safety check for index
-			mut field_type := if idx < val_typ.fields.len {
+			mut field_type := if idx >= 0 && idx < val_typ.fields.len {
 				val_typ.fields[idx]
 			} else {
 				// Type resolution failed (val_typ.fields is empty)
