@@ -427,21 +427,21 @@ fn (b &Builder) resolve_method_fn_name(concrete_type string, method_name string)
 		return ''
 	}
 	candidate := '${concrete_type}__${method_name}'
-	if map_has_key_type_id(b.func_ret_types, candidate) {
+	if b.find_function(candidate) >= 0 {
 		return candidate
 	}
 	lower_candidate := '${concrete_type.to_lower()}__${method_name}'
-	if map_has_key_type_id(b.func_ret_types, lower_candidate) {
+	if b.find_function(lower_candidate) >= 0 {
 		return lower_candidate
 	}
 	mod_name := b.module_for_type_name(concrete_type)
 	if !concrete_type.contains('__') && mod_name != '' && mod_name != 'main' {
 		mod_candidate := '${mod_name}__${concrete_type}__${method_name}'
-		if map_has_key_type_id(b.func_ret_types, mod_candidate) {
+		if b.find_function(mod_candidate) >= 0 {
 			return mod_candidate
 		}
 		mod_lower_candidate := '${mod_name}__${concrete_type.to_lower()}__${method_name}'
-		if map_has_key_type_id(b.func_ret_types, mod_lower_candidate) {
+		if b.find_function(mod_lower_candidate) >= 0 {
 			return mod_lower_candidate
 		}
 	}
@@ -775,6 +775,43 @@ fn (mut b Builder) new_func_ref_value(name string, typ TypeID) ValueID {
 }
 
 fn (mut b Builder) remap_missing_runtime_fn(name string) string {
+	// Normalize common module/type-qualified callback names to the real runtime
+	// helpers that are generated in this build.
+	if name.starts_with('types__Array__') {
+		method := name['types__Array__'.len..]
+		for candidate in ['array__${method}', 'builtin__array__${method}'] {
+			if b.find_function(candidate) >= 0 {
+				return candidate
+			}
+		}
+	}
+	if name.starts_with('types__Map__') {
+		method := name['types__Map__'.len..]
+		for candidate in ['builtin__map__${method}', 'map__${method}'] {
+			if b.find_function(candidate) >= 0 {
+				return candidate
+			}
+		}
+	}
+	if name == 'array__build' && b.find_function('builder__Builder__build') >= 0 {
+		return 'builder__Builder__build'
+	}
+	if name == 'init_universe' && b.find_function('types__init_universe') >= 0 {
+		return 'types__init_universe'
+	}
+	if name == 'gen_v__new_gen' && b.find_function('v__new_gen') >= 0 {
+		return 'v__new_gen'
+	}
+	if name == 'ast__Expr__type_name' && b.find_function(name) < 0 {
+		b.generate_str_stub(name)
+		return name
+	}
+	if name in ['time__Duration', 'ssa__TypeID', 'token__Pos', 'ast__Expr', 'ast__Type', 'types__Type', 'types__Scope', 'types__Type__get_return_type']
+		&& b.find_function(name) < 0 {
+		b.generate_unary_passthrough_stub(name)
+		return name
+	}
+
 	if name == 'array__push_noscan' && !map_has_key_type_id(b.func_ret_types, name) {
 		if map_has_key_type_id(b.func_ret_types, 'array__push') {
 			return 'array__push'
@@ -997,7 +1034,7 @@ fn (b &Builder) resolve_receiver_method_name(recv_name string, mangled_method st
 			continue
 		}
 		seen[candidate] = true
-		if map_has_key_type_id(b.func_ret_types, candidate) {
+		if b.find_function(candidate) >= 0 {
 			return candidate
 		}
 	}
@@ -6316,7 +6353,7 @@ fn (mut b Builder) expr_ident(node ast.Ident) ValueID {
 		}
 	}
 	// Function value used as an expression (e.g. map hash/eq callback args).
-	if map_has_key_type_id(b.func_ret_types, node.name) || b.find_function(node.name) >= 0 {
+	if b.find_function(node.name) >= 0 {
 		i64_t := b.mod.type_store.get_int(64)
 		return b.new_func_ref_value(node.name, i64_t)
 	}

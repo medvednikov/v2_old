@@ -363,6 +363,13 @@ fn (mut g Gen) gen_func(func mir.Function) {
 		g.emit_str_reg_offset(8, 29, g.x8_save_offset)
 	}
 
+	// The Mach-O LC_MAIN entrypoint invokes `main` with C-style argc/argv in
+	// x0/x1. Persist them to builtin globals so `os.args` / `arguments()` work.
+	if func.name == 'main' {
+		g.store_entry_arg_to_global(0, 'g_main_argc')
+		g.store_entry_arg_to_global(1, 'g_main_argv')
+	}
+
 	// Spill params
 	for i, pid in func.params {
 		param_typ := g.mod.values[pid].typ
@@ -2154,6 +2161,18 @@ fn (mut g Gen) emit_ldr_reg_offset(rt int, rn int, offset int) {
 	}
 }
 
+fn (mut g Gen) store_entry_arg_to_global(reg int, global_name string) {
+	if global_name == '' {
+		return
+	}
+	sym_idx := g.macho.add_undefined('_' + global_name)
+	g.macho.add_reloc(g.macho.text_data.len, sym_idx, arm64_reloc_page21, true)
+	g.emit(asm_adrp(Reg(9)))
+	g.macho.add_reloc(g.macho.text_data.len, sym_idx, arm64_reloc_pageoff12, false)
+	g.emit(asm_add_pageoff(Reg(9)))
+	g.emit_str_reg_offset(reg, 9, 0)
+}
+
 fn (mut g Gen) emit(code u32) {
 	write_u32_le(mut g.macho.text_data, code)
 }
@@ -2623,8 +2642,11 @@ fn (mut g Gen) allocate_registers(func mir.Function) {
 	// Reserve x8/x9 as backend data path scratch registers.
 	// Reserve x10/x11/x12 for helper temporaries (large offset materialization,
 	// address arithmetic, and spill-free internal moves).
-	short_regs := [13, 14, 15]
-	long_regs := [19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
+	// Temporary conservative mode: keep values stack-resident for correctness.
+	// This avoids backend miscompilations caused by incomplete live interval
+	// modeling across complex CFG/aggregate paths.
+	short_regs := []int{}
+	long_regs := []int{}
 
 	// Reusable arrays to avoid allocation in the hot loop
 	mut used := []bool{len: 32, init: false}
