@@ -13707,7 +13707,7 @@ fn (t &Transformer) generate_array_str_fn(fn_name string, elem_type string) ast.
 		}
 	}
 
-	// strings__Builder__write_string(&sb, elem_str(*(elem_type*)array__get(a, i)))
+	// strings__Builder__write_string(&sb, elem_str(a[i]))
 	for_body << ast.ExprStmt{
 		expr: ast.CallExpr{
 			lhs:  ast.Ident{
@@ -13720,35 +13720,20 @@ fn (t &Transformer) generate_array_str_fn(fn_name string, elem_type string) ast.
 						name: 'sb'
 					}
 				}),
-				// elem_str(*(elem_type*)array__get(a, i))
-				ast.Expr(ast.CallOrCastExpr{
+				ast.Expr(ast.CallExpr{
 					lhs:  ast.Ident{
 						name: elem_str_fn
 					}
-					expr: ast.PrefixExpr{
-						op:   .mul
-						expr: ast.CastExpr{
-							typ:  ast.PrefixExpr{
-								op:   .amp
-								expr: ast.Ident{
-									name: elem_type
-								}
+					args: [
+						ast.Expr(ast.IndexExpr{
+							lhs:  ast.Ident{
+								name: 'a'
 							}
-							expr: ast.CallExpr{
-								lhs:  ast.Ident{
-									name: 'array__get'
-								}
-								args: [
-									ast.Expr(ast.Ident{
-										name: 'a'
-									}),
-									ast.Expr(ast.Ident{
-										name: 'i'
-									}),
-								]
+							expr: ast.Ident{
+								name: 'i'
 							}
-						}
-					}
+						}),
+					]
 				}),
 			]
 		}

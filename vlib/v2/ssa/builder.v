@@ -2074,6 +2074,34 @@ fn (mut b Builder) variadic_elem_type_from_env(name string) ?TypeID {
 	return none
 }
 
+fn (mut b Builder) is_variadic_fn_from_env(name string) bool {
+	if b.env == unsafe { nil } || name == '' {
+		return false
+	}
+	mut module_name := b.cur_module
+	mut fn_name := name
+	if name.starts_with('builtin__') {
+		module_name = 'builtin'
+		fn_name = name[9..]
+	} else if sep := name.index('__') {
+		module_name = name[..sep]
+		fn_name = name[sep + 2..]
+	}
+	mut modules := []string{}
+	if module_name != '' {
+		modules << module_name
+	}
+	if module_name != 'builtin' {
+		modules << 'builtin'
+	}
+	for mod_name in modules {
+		if fn_typ := b.env.lookup_fn(mod_name, fn_name) {
+			return fn_typ.is_variadic_fn()
+		}
+	}
+	return false
+}
+
 fn (mut b Builder) pack_variadic_call_args(name string, mut args []ValueID) {
 	fn_idx := b.find_function(name)
 	if fn_idx < 0 || fn_idx >= b.mod.funcs.len {
@@ -2092,6 +2120,12 @@ fn (mut b Builder) pack_variadic_call_args(name string, mut args []ValueID) {
 	if array_struct_t == 0 {
 		return
 	}
+	// Only apply variadic packing for declared variadic functions.
+	// Non-variadic calls that happen to end with `[]T`/`*array` must keep
+	// their original argument shape.
+	if !b.is_variadic_fn_from_env(name) {
+		return
+	}
 	fixed_count := params.len - 1
 	if args.len < fixed_count {
 		return
@@ -2106,6 +2140,13 @@ fn (mut b Builder) pack_variadic_call_args(name string, mut args []ValueID) {
 					last_arg_info := b.mod.type_store.types[last_arg_typ]
 					if last_arg_info.kind == .ptr_t
 						&& b.is_runtime_array_struct_type(last_arg_info.elem_type) {
+						return
+					}
+					// Non-variadic helpers like `Array_T_str` often take `*array`
+					// and callers provide a by-value runtime array. Box the value as
+					// pointer instead of repacking it as variadic payload.
+					if b.is_runtime_array_struct_type(last_arg_typ) {
+						args[fixed_count] = b.box_call_arg_as_ptr(last_arg)
 						return
 					}
 				}
@@ -2287,6 +2328,111 @@ fn (mut b Builder) adjust_call_args_for_fn(name string, mut args []ValueID) {
 		}
 	}
 	b.pack_variadic_call_args(name, mut args)
+}
+
+fn (mut b Builder) adjust_mut_ptr_args_from_exprs(name string, arg_exprs []ast.Expr, mut args []ValueID) {
+	fn_idx := b.find_function(name)
+	if fn_idx < 0 || fn_idx >= b.mod.funcs.len {
+		return
+	}
+	params := b.mod.funcs[fn_idx].params
+	if params.len == 0 || args.len == 0 || arg_exprs.len == 0 {
+		return
+	}
+	mut limit := params.len
+	if args.len < limit {
+		limit = args.len
+	}
+	if arg_exprs.len < limit {
+		limit = arg_exprs.len
+	}
+	for i in 0 .. limit {
+		param_val := params[i]
+		if param_val <= 0 || param_val >= b.mod.values.len {
+			continue
+		}
+		param_typ := b.mod.values[param_val].typ
+		if param_typ <= 0 || param_typ >= b.mod.type_store.types.len {
+			continue
+		}
+		param_info := b.mod.type_store.types[param_typ]
+		if param_info.kind != .ptr_t {
+			continue
+		}
+
+		mut arg_expr := b.unwrap_paren_expr(arg_exprs[i])
+		mut is_mut_arg := false
+		for {
+			cur_expr := arg_expr
+			if cur_expr is ast.ModifierExpr {
+				if cur_expr.kind == .key_mut {
+					is_mut_arg = true
+					arg_expr = b.unwrap_paren_expr(cur_expr.expr)
+					continue
+				}
+			}
+			if cur_expr is ast.PrefixExpr {
+				if cur_expr.op == .key_mut {
+					is_mut_arg = true
+					arg_expr = b.unwrap_paren_expr(cur_expr.expr)
+					continue
+				}
+			}
+			break
+		}
+		if !is_mut_arg {
+			continue
+		}
+
+		arg_val := args[i]
+		if arg_val <= 0 || arg_val >= b.mod.values.len {
+			continue
+		}
+		arg_typ := b.mod.values[arg_val].typ
+		if arg_typ <= 0 || arg_typ >= b.mod.type_store.types.len {
+			continue
+		}
+		arg_info := b.mod.type_store.types[arg_typ]
+		if arg_info.kind == .ptr_t && arg_info.elem_type == param_info.elem_type {
+			continue
+		}
+
+		// For addressable mut arguments, prefer passing their address.
+		mut addr := ValueID(0)
+		match arg_expr {
+			ast.Ident, ast.SelectorExpr, ast.IndexExpr {
+				addr = b.addr(arg_expr)
+			}
+			else {}
+		}
+		if addr > 0 && addr < b.mod.values.len {
+			addr_typ := b.mod.values[addr].typ
+			if addr_typ == param_typ {
+				args[i] = addr
+				continue
+			}
+			if addr_typ > 0 && addr_typ < b.mod.type_store.types.len {
+				addr_info := b.mod.type_store.types[addr_typ]
+				if addr_info.kind == .ptr_t {
+					if addr_info.elem_type == param_info.elem_type {
+						args[i] = addr
+						continue
+					}
+					if addr_info.elem_type == param_typ {
+						args[i] = b.mod.add_instr(.load, b.cur_block, param_typ, [
+							addr,
+						])
+						continue
+					}
+				}
+			}
+		}
+
+		// Mutable temporaries (e.g. mut array__slice(...)) need stable storage.
+		if arg_typ == param_info.elem_type {
+			args[i] = b.box_call_arg_as_ptr(arg_val)
+		}
+	}
 }
 
 fn (mut b Builder) adjust_map_ptr_args_from_exprs(name string, arg_exprs []ast.Expr, mut args []ValueID) {
@@ -3711,6 +3857,102 @@ fn (mut b Builder) array_elem_type_from_types_type(typ types.Type) ?TypeID {
 	return none
 }
 
+fn (mut b Builder) array_alias_elem_type_name_to_ssa(elem_name string) ?TypeID {
+	if elem_name == '' {
+		return none
+	}
+	mut base_name := elem_name
+	mut ptr_depth := 0
+	for base_name.ends_with('*') {
+		base_name = base_name[..base_name.len - 1].trim_space()
+		ptr_depth++
+	}
+	mut base_typ := TypeID(0)
+	match base_name {
+		'int' {
+			// Keep `int` width consistent with current SSA primitive mapping.
+			base_typ = b.mod.type_store.get_int(64)
+		}
+		'i8' {
+			base_typ = b.mod.type_store.get_int(8)
+		}
+		'i16' {
+			base_typ = b.mod.type_store.get_int(16)
+		}
+		'i32' {
+			base_typ = b.mod.type_store.get_int(32)
+		}
+		'i64' {
+			base_typ = b.mod.type_store.get_int(64)
+		}
+		'u8', 'byte' {
+			base_typ = b.mod.type_store.get_int(8)
+		}
+		'u16' {
+			base_typ = b.mod.type_store.get_int(16)
+		}
+		'u32' {
+			base_typ = b.mod.type_store.get_int(32)
+		}
+		'u64' {
+			base_typ = b.mod.type_store.get_int(64)
+		}
+		'bool' {
+			base_typ = b.mod.type_store.get_int(8)
+		}
+		'rune' {
+			base_typ = b.mod.type_store.get_int(32)
+		}
+		'f32' {
+			base_typ = b.mod.type_store.get_float(32)
+		}
+		'f64' {
+			base_typ = b.mod.type_store.get_float(64)
+		}
+		'voidptr', 'charptr', 'byteptr' {
+			i8_t := b.mod.type_store.get_int(8)
+			base_typ = b.mod.type_store.get_ptr(i8_t)
+		}
+		else {
+			base_typ = b.ast_type_to_ssa(ast.Expr(ast.Ident{
+				name: base_name
+			}))
+		}
+	}
+	if base_typ <= 0 {
+		return none
+	}
+	mut typ := base_typ
+	for _ in 0 .. ptr_depth {
+		typ = b.mod.type_store.get_ptr(typ)
+	}
+	return typ
+}
+
+fn (mut b Builder) array_elem_type_from_array_alias_name(type_name string) ?TypeID {
+	if type_name == '' {
+		return none
+	}
+	mut name := type_name
+	if name.starts_with('builtin__') {
+		name = name['builtin__'.len..]
+	}
+	if name.starts_with('Array_fixed_') {
+		rest := name['Array_fixed_'.len..]
+		last_sep := rest.last_index('_') or { return none }
+		if last_sep <= 0 {
+			return none
+		}
+		elem_name := rest[..last_sep]
+		return b.array_alias_elem_type_name_to_ssa(elem_name)
+	}
+	if name.starts_with('Array_') {
+		elem_name := name['Array_'.len..]
+		return b.array_alias_elem_type_name_to_ssa(elem_name)
+	}
+	return none
+}
+
 fn (mut b Builder) struct_field_type_from_types_type(typ types.Type, field_name string) ?types.Type {
 	match typ {
 		types.Struct {
@@ -4460,6 +4702,11 @@ fn (mut b Builder) build_fn(decl ast.FnDecl, fn_id int) {
 				else {}
 			}
 		}
+		if receiver.name !in b.var_array_elem_types && receiver.typ is ast.Ident {
+			if elem_t := b.array_elem_type_from_array_alias_name(receiver.typ.name) {
+				b.var_array_elem_types[receiver.name] = elem_t
+			}
+		}
 	}
 
 	// FIX: Access params via decl.typ.params
@@ -4532,6 +4779,11 @@ fn (mut b Builder) build_fn(decl ast.FnDecl, fn_id int) {
 					}
 				}
 				else {}
+			}
+		}
+		if param.name !in b.var_array_elem_types && param.typ is ast.Ident {
+			if elem_t := b.array_elem_type_from_array_alias_name(param.typ.name) {
+				b.var_array_elem_types[param.name] = elem_t
 			}
 		}
 		if param.typ is ast.Type {
@@ -7940,6 +8192,7 @@ fn (mut b Builder) expr_call(node ast.CallExpr) ValueID {
 	if !is_method_call {
 		b.adjust_map_ptr_args_from_exprs(name, node.args, mut args)
 	}
+	b.adjust_mut_ptr_args_from_exprs(name, node.args, mut args)
 
 	// For method calls, prepend receiver as first argument
 	if is_method_call && receiver_val != 0 {
@@ -8604,6 +8857,7 @@ fn (mut b Builder) expr_call_or_cast(node ast.CallOrCastExpr) ValueID {
 	if !is_method_call {
 		b.adjust_map_ptr_args_from_exprs(name, [node.expr], mut args)
 	}
+	b.adjust_mut_ptr_args_from_exprs(name, [node.expr], mut args)
 
 	// For method calls, prepend receiver as first argument
 	if is_method_call && receiver_val != 0 {

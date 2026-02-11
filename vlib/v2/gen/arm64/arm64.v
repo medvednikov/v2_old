@@ -268,9 +268,12 @@ fn (mut g Gen) gen_func(func mir.Function) {
 			}
 
 			if instr.op == .insertvalue {
-				// Tuple/struct needs space for all fields (8 bytes each)
+				// Tuple/struct needs full ABI size, not just fields.len * 8.
 				tuple_typ := g.mod.type_store.types[instr.typ]
-				tuple_size := tuple_typ.fields.len * 8
+				mut tuple_size := g.type_size(instr.typ)
+				if tuple_size <= 0 {
+					tuple_size = tuple_typ.fields.len * 8
+				}
 				slot_offset = (slot_offset + 15) & ~0xF
 				slot_offset += tuple_size
 				g.stack_map[val_id] = -slot_offset
@@ -299,7 +302,10 @@ fn (mut g Gen) gen_func(func mir.Function) {
 				// Check if call returns a tuple
 				result_typ := g.mod.type_store.types[val.typ]
 				if result_typ.kind == .struct_t && result_typ.fields.len > 1 {
-					tuple_size := result_typ.fields.len * 8
+					mut tuple_size := g.type_size(val.typ)
+					if tuple_size <= 0 {
+						tuple_size = result_typ.fields.len * 8
+					}
 					slot_offset = (slot_offset + 15) & ~0xF
 					slot_offset += tuple_size
 					g.stack_map[val_id] = -slot_offset
@@ -762,9 +768,14 @@ fn (mut g Gen) gen_instr(val_id int) {
 				// Destination expects a small multi-field struct by value.
 				num_fields := (dst_struct_size + 7) / 8
 				mut src_points_to_struct := false
-				if dst_struct_typ_id > 0 && val_typ.kind == .ptr_t
-					&& val_typ.elem_type == dst_struct_typ_id {
-					src_points_to_struct = true
+				if dst_struct_typ_id > 0 && val_typ.kind == .ptr_t && val_typ.elem_type > 0
+					&& val_typ.elem_type < g.mod.type_store.types.len {
+					src_elem_typ := g.mod.type_store.types[val_typ.elem_type]
+					src_elem_size := g.type_size(val_typ.elem_type)
+					if val_typ.elem_type == dst_struct_typ_id
+						|| (src_elem_typ.kind == .struct_t && src_elem_size == dst_struct_size) {
+						src_points_to_struct = true
+					}
 				}
 				if !src_has_storage && !src_points_to_struct {
 					g.emit_mov_reg(10, 31)
@@ -860,11 +871,10 @@ fn (mut g Gen) gen_instr(val_id int) {
 				if result_typ_id > 0 && result_typ_id < g.mod.type_store.types.len {
 					result_typ := g.mod.type_store.types[result_typ_id]
 					result_size := g.type_size(result_typ_id)
-					if result_typ.kind == .struct_t && result_typ.fields.len > 1
-						&& result_size <= 16 {
+					if result_typ.kind == .struct_t && result_size > 8 && result_size <= 16 {
 						if result_offset := g.stack_map[val_id] {
-							num_fields := result_typ.fields.len
-							for i in 0 .. num_fields {
+							num_chunks := (result_size + 7) / 8
+							for i in 0 .. num_chunks {
 								g.emit(asm_ldr_imm(Reg(10), Reg(ptr_reg), u32(i)))
 								g.emit_str_reg_offset(10, 29, result_offset + i * 8)
 							}
@@ -1415,15 +1425,40 @@ fn (mut g Gen) gen_instr(val_id int) {
 					if dest_typ.kind == .struct_t && dest_size > 8 {
 						if dest_off := g.stack_map[dest_id] {
 							num_chunks := (dest_size + 7) / 8
-							if src_off := g.stack_map[src_id] {
-								// Use x12 as source pointer: emit_str_reg_offset can clobber x11.
-								mut src_ptr_reg := 12
-								if dest_size > 16
-									&& g.large_aggregate_stack_value_is_pointer(src_id) {
-									g.emit_ldr_reg_offset(src_ptr_reg, 29, src_off)
-								} else {
-									g.emit_add_fp_imm(src_ptr_reg, src_off)
+							// Use x12 as source pointer: emit_str_reg_offset can clobber x11.
+							mut src_ptr_reg := 12
+							mut can_copy := false
+							if src_id > 0 && src_id < g.mod.values.len {
+								src_typ_id := g.mod.values[src_id].typ
+								if src_typ_id > 0 && src_typ_id < g.mod.type_store.types.len {
+									src_typ := g.mod.type_store.types[src_typ_id]
+									// Aggregate sources in registers/slots are often address-typed
+									// (including bitcasted pointers). Treat pointer sources as
+									// source addresses for by-value struct copies.
+									if src_typ.kind == .ptr_t {
+										if src_reg := g.reg_map[src_id] {
+											src_ptr_reg = src_reg
+										} else if src_off := g.stack_map[src_id] {
+											g.emit_ldr_reg_offset(src_ptr_reg, 29, src_off)
+										} else {
+											g.load_val_to_reg(src_ptr_reg, src_id)
+										}
+										can_copy = true
+									}
 								}
+							}
+							if !can_copy {
+								if src_off := g.stack_map[src_id] {
+									if dest_size > 16
+										&& g.large_aggregate_stack_value_is_pointer(src_id) {
+										g.emit_ldr_reg_offset(src_ptr_reg, 29, src_off)
+									} else {
+										g.emit_add_fp_imm(src_ptr_reg, src_off)
+									}
+									can_copy = true
+								}
+							}
+							if can_copy {
 								for i in 0 .. num_chunks {
 									g.emit(asm_ldr_imm(Reg(10), Reg(src_ptr_reg), u32(i)))
 									g.emit_str_reg_offset(10, 29, dest_off + i * 8)
@@ -1541,29 +1576,94 @@ fn (mut g Gen) gen_instr(val_id int) {
 				elem_off = g.struct_field_offset_bytes(instr.typ, idx)
 			}
 
-			// Copy existing tuple data if not undef
+			// Copy existing tuple data if not undef.
 			tuple_val := g.mod.values[tuple_id]
 			if !(tuple_val.kind == .constant && tuple_val.name == 'undef') {
-				// Copy full aggregate storage from source tuple.
-				tuple_offset := g.stack_map[tuple_id]
-				if tuple_size > 16 && g.large_aggregate_stack_value_is_pointer(tuple_id) {
-					// Keep source pointer in x12 so stores can use x11 scratch safely.
-					g.emit_ldr_reg_offset(12, 29, tuple_offset)
+				mut copied_tuple := false
+				if tuple_offset := g.stack_map[tuple_id] {
+					if tuple_size > 16 && g.large_aggregate_stack_value_is_pointer(tuple_id) {
+						// Keep source pointer in x12 so stores can use x11 scratch safely.
+						g.emit_ldr_reg_offset(12, 29, tuple_offset)
+						for i in 0 .. num_chunks {
+							g.emit_ldr_reg_offset(9, 12, i * 8)
+							g.emit_str_reg_offset(9, 29, result_offset + i * 8)
+						}
+					} else {
+						for i in 0 .. num_chunks {
+							g.emit_ldr_reg_offset(9, 29, tuple_offset + i * 8)
+							g.emit_str_reg_offset(9, 29, result_offset + i * 8)
+						}
+					}
+					copied_tuple = true
+				} else if src_reg := g.reg_map[tuple_id] {
 					for i in 0 .. num_chunks {
-						g.emit_ldr_reg_offset(9, 12, i * 8)
+						g.emit(asm_ldr_imm(Reg(9), Reg(src_reg), u32(i)))
 						g.emit_str_reg_offset(9, 29, result_offset + i * 8)
 					}
-				} else {
+					copied_tuple = true
+				}
+				if !copied_tuple {
+					// Deterministic fallback for missing aggregate backing bytes.
+					g.emit_mov_reg(9, 31)
 					for i in 0 .. num_chunks {
-						g.emit_ldr_reg_offset(9, 29, tuple_offset + i * 8)
 						g.emit_str_reg_offset(9, 29, result_offset + i * 8)
 					}
 				}
+			} else {
+				// Start from zeroed storage for `insertvalue(undef, ...)`.
+				g.emit_mov_reg(9, 31)
+				for i in 0 .. num_chunks {
+					g.emit_str_reg_offset(9, 29, result_offset + i * 8)
+				}
 			}
 
-			// Store the new element at the specified index
-			g.load_val_to_reg(8, elem_id)
-			g.emit_str_reg_offset(8, 29, result_offset + elem_off)
+			// Store the new element at the specified index. Aggregate fields need
+			// full-width copies, not a single 8-byte store.
+			mut elem_typ_id := ssa.TypeID(0)
+			if tuple_typ.kind == .struct_t && idx >= 0 && idx < tuple_typ.fields.len {
+				elem_typ_id = tuple_typ.fields[idx]
+			} else if elem_id > 0 && elem_id < g.mod.values.len {
+				elem_typ_id = g.mod.values[elem_id].typ
+			}
+			mut elem_size := if elem_typ_id > 0 { g.type_size(elem_typ_id) } else { 8 }
+			if elem_size <= 0 {
+				elem_size = 8
+			}
+			if elem_size <= 8 {
+				g.load_val_to_reg(8, elem_id)
+				g.emit_str_reg_offset(8, 29, result_offset + elem_off)
+			} else {
+				elem_chunks := (elem_size + 7) / 8
+				mut copied_elem := false
+				if elem_offset := g.stack_map[elem_id] {
+					mut src_ptr_reg := 12
+					if elem_size > 16 && g.large_aggregate_stack_value_is_pointer(elem_id) {
+						g.emit_ldr_reg_offset(src_ptr_reg, 29, elem_offset)
+					} else {
+						g.emit_add_fp_imm(src_ptr_reg, elem_offset)
+					}
+					for i in 0 .. elem_chunks {
+						g.emit(asm_ldr_imm(Reg(10), Reg(src_ptr_reg), u32(i)))
+						g.emit_str_reg_offset(10, 29, result_offset + elem_off + i * 8)
+					}
+					copied_elem = true
+				} else if src_reg := g.reg_map[elem_id] {
+					for i in 0 .. elem_chunks {
+						g.emit(asm_ldr_imm(Reg(10), Reg(src_reg), u32(i)))
+						g.emit_str_reg_offset(10, 29, result_offset + elem_off + i * 8)
+					}
+					copied_elem = true
+				}
+				if !copied_elem {
+					// Best effort fallback: store first word, clear the rest.
+					g.load_val_to_reg(8, elem_id)
+					g.emit_str_reg_offset(8, 29, result_offset + elem_off)
+					g.emit_mov_reg(10, 31)
+					for i in 1 .. elem_chunks {
+						g.emit_str_reg_offset(10, 29, result_offset + elem_off + i * 8)
+					}
+				}
+			}
 		}
 		else {
 			eprintln('arm64: unknown instruction ${op} (${instr.selected_op})')
@@ -2349,12 +2449,41 @@ fn (mut g Gen) allocate_registers(func mir.Function) {
 	mut intervals := map[int]&Interval{}
 	mut call_indices := []int{}
 	mut instr_idx := 0
+	// Phi elimination lowers edge copies as `.assign dest, src` and leaves
+	// placeholder `.bitcast` values for former phis. Keep these carried values
+	// on the stack so loop-carried state does not depend on linearized interval
+	// approximations in the register allocator.
+	mut phi_related_vals := map[int]bool{}
+	for blk_id in func.blocks {
+		blk := g.mod.blocks[blk_id]
+		for val_id in blk.instrs {
+			val := g.mod.values[val_id]
+			if val.kind != .instruction {
+				continue
+			}
+			instr := g.mod.instrs[val.index]
+			if instr.op == .assign {
+				phi_related_vals[val_id] = true
+				if instr.operands.len > 0 {
+					phi_related_vals[instr.operands[0]] = true
+				}
+				if instr.operands.len > 1 {
+					phi_related_vals[instr.operands[1]] = true
+				}
+			} else if instr.op == .bitcast && instr.operands.len == 0 {
+				phi_related_vals[val_id] = true
+			}
+		}
+	}
 
 	// Map block index to instruction range
 	mut block_start := map[int]int{}
 	mut block_end := map[int]int{}
 
 	for pid in func.params {
+		if pid in phi_related_vals {
+			continue
+		}
 		intervals[pid] = &Interval{
 			val_id: pid
 			start:  0
@@ -2370,7 +2499,7 @@ fn (mut g Gen) allocate_registers(func mir.Function) {
 			if val.kind == .instruction || val.kind == .argument {
 				// Check if this is a call with indirect struct return (> 16 bytes)
 				// These values must stay on the stack - don't register-allocate them
-				mut skip_interval := false
+				mut skip_interval := val_id in phi_related_vals
 				if val.kind == .instruction {
 					instr := g.mod.instrs[val.index]
 					if instr.op in [.call, .call_indirect, .call_sret] {
@@ -2408,6 +2537,9 @@ fn (mut g Gen) allocate_registers(func mir.Function) {
 			}
 
 			for op in instr.operands {
+				if op in phi_related_vals {
+					continue
+				}
 				if g.mod.values[op].kind in [.instruction, .argument] {
 					if mut interval := intervals[op] {
 						if instr_idx > interval.end {
@@ -2433,6 +2565,14 @@ fn (mut g Gen) allocate_registers(func mir.Function) {
 
 	// Mark values used in different blocks than defined - extend to entire function
 	total_instrs := instr_idx
+	// Parameters can be consumed in any CFG block (including loop bodies).
+	// Keep them live for the full function so they are not re-used by
+	// later temporaries before all dynamic iterations/branches are done.
+	for pid in func.params {
+		if mut interval := intervals[pid] {
+			interval.end = total_instrs
+		}
+	}
 	for blk_id in func.blocks {
 		blk := g.mod.blocks[blk_id]
 		for val_id in blk.instrs {
@@ -2442,6 +2582,9 @@ fn (mut g Gen) allocate_registers(func mir.Function) {
 			}
 			instr := g.mod.instrs[val.index]
 			for op in instr.operands {
+				if op in phi_related_vals {
+					continue
+				}
 				if g.mod.values[op].kind in [.instruction, .argument] {
 					if def_blk := block_of_def[op] {
 						if def_blk != blk_id {
