@@ -231,7 +231,10 @@ fn (mut g Gen) gen_globals() {
 		if gvar.linkage == .external {
 			continue
 		}
-		tname := g.type_name(gvar.typ)
+		mut tname := g.type_name(gvar.typ)
+		if tname == 'void' {
+			tname = 'int64_t'
+		}
 		gname := g.global_c_names[i]
 		if gvar.is_constant || gvar.initial_value != 0 {
 			g.sb.writeln('${tname} ${gname} = ${g.global_init_expr(gvar)};')
@@ -523,6 +526,7 @@ fn (mut g Gen) gen_instr(val_id int) {
 			mut callee_ret_typ_id := ssa.TypeID(0)
 			mut has_callee_ret_typ := false
 			mut prepend_implicit_first_arg := false
+			mut implicit_first_arg_id := ssa.ValueID(0)
 			call_arg_ids := if instr.operands.len > 1 {
 				instr.operands[1..]
 			} else {
@@ -540,6 +544,33 @@ fn (mut g Gen) gen_instr(val_id int) {
 					}
 					prepend_implicit_first_arg = g.uses_implicit_constructor_receiver_arg(f,
 						call_arg_ids.len)
+				}
+			}
+			// Recovery path: some transformed calls can arrive as `receiver__method(args...)`
+			// without the implicit receiver argument. If the receiver name matches a current
+			// function parameter, prepend it and resolve by method suffix.
+			if !has_impl && !known_c_symbol && fn_raw_name.contains('__') {
+				recv_name := fn_raw_name.all_before('__')
+				method_suffix := fn_raw_name.all_after('__')
+				if recv_name != '' && method_suffix != '' {
+					if self_arg_id := g.current_fn_param_id_by_name(recv_name) {
+						mut augmented_args := []ssa.ValueID{cap: call_arg_ids.len + 1}
+						augmented_args << self_arg_id
+						augmented_args << call_arg_ids
+						if f := g.resolve_function(method_suffix, augmented_args, val.typ) {
+							has_impl = true
+							resolved_fn_name = f.name
+							fn_name = g.mangle_fn_name(resolved_fn_name)
+							callee_ret_typ_id = f.typ
+							has_callee_ret_typ = true
+							expected_param_types.clear()
+							for pid in g.signature_params(f) {
+								expected_param_types << g.mod.values[pid].typ
+							}
+							prepend_implicit_first_arg = true
+							implicit_first_arg_id = self_arg_id
+						}
+					}
 				}
 			}
 			if !has_impl && !known_c_symbol {
@@ -575,7 +606,15 @@ fn (mut g Gen) gen_instr(val_id int) {
 
 			mut args_str := []string{}
 			if has_impl && prepend_implicit_first_arg && expected_param_types.len > 0 {
-				args_str << g.zero_value_expr(expected_param_types[0])
+				if implicit_first_arg_id > 0 && implicit_first_arg_id < g.mod.values.len {
+					mut implicit_expr := g.val_str(implicit_first_arg_id)
+					implicit_actual_typ := g.value_type_id(implicit_first_arg_id)
+					implicit_expr = g.coerce_call_arg(implicit_expr, implicit_actual_typ,
+						expected_param_types[0])
+					args_str << implicit_expr
+				} else {
+					args_str << g.zero_value_expr(expected_param_types[0])
+				}
 			}
 			expected_param_offset := if prepend_implicit_first_arg { 1 } else { 0 }
 			for i := 1; i < instr.operands.len; i++ {
@@ -592,6 +631,19 @@ fn (mut g Gen) gen_instr(val_id int) {
 						0
 					}
 					expected_typ_id := expected_param_types[param_idx]
+					if expected_typ_id > 0 && expected_typ_id < g.mod.type_store.types.len
+						&& g.mod.type_store.types[expected_typ_id].kind == .int_t {
+						mut is_fn_symbol := false
+						if arg_id > 0 && arg_id < g.mod.values.len
+							&& g.mod.values[arg_id].kind == .func_ref {
+							is_fn_symbol = true
+						} else if _ := g.function_index(arg_expr) {
+							is_fn_symbol = true
+						}
+						if is_fn_symbol {
+							arg_expr = '(int64_t)(uintptr_t)(${arg_expr})'
+						}
+					}
 					if g.should_pass_call_arg_by_ref(resolved_fn_name, param_idx, actual_typ_id,
 						expected_typ_id)
 					{
@@ -1592,6 +1644,26 @@ fn (g Gen) coerce_known_c_symbol_arg(name string, arg_index int, arg_expr string
 				arg_expr
 			}
 		}
+		'memcpy', 'memmove' {
+			if arg_index == 0 || arg_index == 1 {
+				'(void*)(uintptr_t)(${arg_expr})'
+			} else if arg_index == 2 {
+				'(size_t)(uintptr_t)(${arg_expr})'
+			} else {
+				arg_expr
+			}
+		}
+		'memset' {
+			if arg_index == 0 {
+				'(void*)(uintptr_t)(${arg_expr})'
+			} else if arg_index == 1 {
+				'(int)(${arg_expr})'
+			} else if arg_index == 2 {
+				'(size_t)(uintptr_t)(${arg_expr})'
+			} else {
+				arg_expr
+			}
+		}
 		else {
 			arg_expr
 		}
@@ -1954,6 +2026,23 @@ fn (g Gen) signature_params(func ssa.Function) []ssa.ValueID {
 	return g.effective_params(func)
 }
 
+fn (g Gen) current_fn_param_id_by_name(name string) ?ssa.ValueID {
+	if name == '' || g.current_fn_idx < 0 || g.current_fn_idx >= g.mod.funcs.len {
+		return none
+	}
+	func := g.mod.funcs[g.current_fn_idx]
+	for pid in g.signature_params(func) {
+		if pid <= 0 || pid >= g.mod.values.len {
+			continue
+		}
+		pname := g.mod.values[pid].name
+		if pname == name || pname.ends_with('_${name}') || pname.ends_with('__${name}') {
+			return pid
+		}
+	}
+	return none
+}
+
 fn (mut g Gen) init_function_lookups() {
 	g.fn_lookup.clear()
 	g.fn_exact_lookup.clear()
@@ -2105,18 +2194,11 @@ fn (g Gen) edge_has_zero_inits(pred_blk_id int, dest_blk_id int) bool {
 }
 
 fn (mut g Gen) emit_edge_zero_inits(pred_blk_id int, dest_blk_id int) {
-	if pred_blk_id < 0 || dest_blk_id < 0 {
-		return
-	}
-	key := edge_key(pred_blk_id, dest_blk_id)
-	vals := g.edge_zero_inits[key] or { return }
-	for val_id in vals {
-		if val_id <= 0 || val_id >= g.mod.values.len {
-			continue
-		}
-		typ_id := g.mod.values[val_id].typ
-		g.sb.writeln('\t\t_v${val_id} = ${g.zero_value_expr(typ_id)};')
-	}
+	// Temporary safety: disabling speculative edge zeroing avoids type-mismatched
+	// zero assignments on values whose inferred SSA type diverges across branches.
+	_ = pred_blk_id
+	_ = dest_blk_id
+	return
 }
 
 fn (g Gen) block_has_assign_to_dest(block_id int, dest_val int) bool {
@@ -2246,6 +2328,9 @@ fn (g Gen) coerce_expr_to_type(expr string, actual_typ_id int, expected_typ_id i
 	}
 	actual := g.mod.type_store.types[actual_typ_id]
 	expected := g.mod.type_store.types[expected_typ_id]
+	if expected.kind == .int_t && expr.starts_with('(string){') {
+		return '(int64_t)(uintptr_t)((${expr}).str)'
+	}
 	if expected.kind == .struct_t {
 		if actual.kind == .ptr_t && actual.elem_type == expected_typ_id {
 			return '*${expr}'
@@ -2263,6 +2348,9 @@ fn (g Gen) coerce_expr_to_type(expr string, actual_typ_id int, expected_typ_id i
 	}
 	if actual.kind == .struct_t && expected.kind != .struct_t {
 		if expected.kind == .ptr_t && expected.elem_type == actual_typ_id {
+			if expr.contains('(') && expr.ends_with(')') {
+				return g.struct_to_ptr_expr(expr, actual_typ_id, expected_typ_id)
+			}
 			return '&(${expr})'
 		}
 		if expected.kind == .ptr_t {
@@ -2274,6 +2362,9 @@ fn (g Gen) coerce_expr_to_type(expr string, actual_typ_id int, expected_typ_id i
 		return g.zero_value_expr(expected_typ_id)
 	}
 	if expected.kind == .ptr_t && actual.kind == .struct_t && expected.elem_type == actual_typ_id {
+		if expr.contains('(') && expr.ends_with(')') {
+			return g.struct_to_ptr_expr(expr, actual_typ_id, expected_typ_id)
+		}
 		return '&(${expr})'
 	}
 	if expected.kind == .ptr_t && g.is_string_type(expected.elem_type)
@@ -2486,6 +2577,10 @@ fn (g Gen) struct_to_ptr_expr(expr string, struct_typ_id int, dst_ptr_typ_id int
 			field0 := g.struct_field_name(t, 0)
 			return '(${dst_name})(uintptr_t)(${expr}.${field0})'
 		}
+	}
+	src_name := g.type_name(struct_typ_id)
+	if expr.contains('(') && expr.ends_with(')') {
+		return '(${dst_name})(uintptr_t)(&(((${src_name}[]){${expr}})[0]))'
 	}
 	return '(${dst_name})(uintptr_t)(&(${expr}))'
 }

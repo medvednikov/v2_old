@@ -223,8 +223,11 @@ fn (b &Builder) is_cmd_v2_self_build() bool {
 	if b.user_files.len != 1 {
 		return false
 	}
-	path := b.user_files[0].replace('\\', '/')
-	return path.ends_with('/cmd/v2/v2.v') || path.ends_with('cmd/v2/v2.v') || path == 'v2.v'
+	path := os.norm_path(b.user_files[0]).replace('\\', '/')
+	if os.file_name(path) == 'v2.v' {
+		return true
+	}
+	return path.ends_with('/cmd/v2/v2.v') || path.ends_with('cmd/v2/v2.v')
 }
 
 fn (mut b Builder) gen_ssa_c() {

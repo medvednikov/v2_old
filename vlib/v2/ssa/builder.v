@@ -1298,9 +1298,10 @@ fn (b &Builder) is_option_like_type_id(type_id TypeID) bool {
 	mut has_state := false
 	mut has_data := false
 	for field_name in t.field_names {
-		if field_name == 'state' {
+		canonical_name := canonical_transformed_field_name(field_name)
+		if canonical_name == 'state' {
 			has_state = true
-		} else if field_name == 'data' {
+		} else if canonical_name == 'data' {
 			has_data = true
 		}
 	}
@@ -1359,6 +1360,13 @@ fn (mut b Builder) coerce_value_to_type(val ValueID, target_type TypeID) ValueID
 	if val_type <= 0 || val_type >= b.mod.type_store.types.len {
 		return val
 	}
+	if !b.is_option_like_type_id(target_type) && b.is_option_like_type_id(val_type) {
+		if data_val := b.option_like_data_value(val) {
+			if data_val > 0 && data_val != val {
+				return b.coerce_value_to_type(data_val, target_type)
+			}
+		}
+	}
 	target_info := b.mod.type_store.types[target_type]
 	val_info := b.mod.type_store.types[val_type]
 	if target_info.kind == .int_t && b.is_string_like_type_id(val_type) && val_info.kind != .ptr_t {
@@ -1368,6 +1376,22 @@ fn (mut b Builder) coerce_value_to_type(val ValueID, target_type TypeID) ValueID
 		mut size_bytes := b.type_size_from_ssa_type(val_type)
 		if size_bytes <= 0 {
 			size_bytes = 24
+		}
+		size_val := b.mod.add_value_node(.constant, i64_t, size_bytes.str(), 0)
+		malloc_sym := b.mod.add_value_node(.unknown, 0, 'malloc', 0)
+		raw_mem := b.mod.add_instr(.call, b.cur_block, voidptr_t, [malloc_sym, size_val])
+		typed_ptr := b.mod.add_instr(.bitcast, b.cur_block, b.mod.type_store.get_ptr(val_type),
+			[raw_mem])
+		b.mod.add_instr(.store, b.cur_block, 0, [val, typed_ptr])
+		return b.mod.add_instr(.bitcast, b.cur_block, target_type, [typed_ptr])
+	}
+	if target_info.kind == .int_t && val_info.kind == .struct_t {
+		i64_t := b.mod.type_store.get_int(64)
+		i8_t := b.mod.type_store.get_int(8)
+		voidptr_t := b.mod.type_store.get_ptr(i8_t)
+		mut size_bytes := b.type_size_from_ssa_type(val_type)
+		if size_bytes <= 0 {
+			size_bytes = 8
 		}
 		size_val := b.mod.add_value_node(.constant, i64_t, size_bytes.str(), 0)
 		malloc_sym := b.mod.add_value_node(.unknown, 0, 'malloc', 0)
@@ -1732,6 +1756,62 @@ fn (mut b Builder) addr_sumtype_variant_field(sum_ptr ValueID, sum_type TypeID, 
 
 fn (b &Builder) get_var_ptr(name string) ?ValueID {
 	return map_get_value_id(b.vars, name)
+}
+
+fn (b &Builder) has_local_name(name string) bool {
+	if name == '' {
+		return false
+	}
+	if map_has_key_value_id(b.vars, name) {
+		return true
+	}
+	if b.cur_func < 0 || b.cur_func >= b.mod.funcs.len {
+		return false
+	}
+	for param_val in b.mod.funcs[b.cur_func].params {
+		if param_val <= 0 || param_val >= b.mod.values.len {
+			continue
+		}
+		if b.mod.values[param_val].name == name {
+			return true
+		}
+	}
+	return false
+}
+
+fn (b &Builder) get_local_struct_type(name string) ?string {
+	if struct_type := b.get_var_struct_type(name) {
+		return struct_type
+	}
+	if name == '' || b.cur_func < 0 || b.cur_func >= b.mod.funcs.len {
+		return none
+	}
+	for param_val in b.mod.funcs[b.cur_func].params {
+		if param_val <= 0 || param_val >= b.mod.values.len {
+			continue
+		}
+		if b.mod.values[param_val].name != name {
+			continue
+		}
+		mut param_typ := b.mod.values[param_val].typ
+		if param_typ <= 0 || param_typ >= b.mod.type_store.types.len {
+			continue
+		}
+		param_info := b.mod.type_store.types[param_typ]
+		if param_info.kind == .ptr_t {
+			param_typ = param_info.elem_type
+		}
+		if param_typ <= 0 || param_typ >= b.mod.type_store.types.len {
+			continue
+		}
+		if b.mod.type_store.types[param_typ].kind != .struct_t {
+			continue
+		}
+		if struct_name := b.struct_name_from_type_id(param_typ) {
+			return b.canonical_struct_type_name(struct_name)
+		}
+	}
+	return none
 }
 
 fn (b &Builder) get_type_alias_base(name string) ?string {
@@ -2931,7 +3011,11 @@ pub fn (mut b Builder) build_fn_signatures(file ast.File) {
 				mut receiver_type := i64_t
 				if stmt.receiver.typ is ast.Ident {
 					if struct_t := b.get_struct_type_id(stmt.receiver.typ.name) {
-						receiver_type = b.mod.type_store.get_ptr(struct_t)
+						receiver_type = if stmt.receiver.is_mut {
+							b.mod.type_store.get_ptr(struct_t)
+						} else {
+							struct_t
+						}
 					} else if stmt.receiver.typ.name.starts_with('Array_') {
 						array_t := b.ensure_runtime_array_type()
 						receiver_type = if stmt.receiver.is_mut {
@@ -2975,7 +3059,14 @@ pub fn (mut b Builder) build_fn_signatures(file ast.File) {
 							}
 						}
 						else {
-							receiver_type = b.ast_type_to_ssa(stmt.receiver.typ)
+							mut base_receiver_type := b.ast_type_to_ssa(stmt.receiver.typ)
+							if base_receiver_type > 0
+								&& base_receiver_type < b.mod.type_store.types.len
+								&& stmt.receiver.is_mut
+								&& b.mod.type_store.types[base_receiver_type].kind != .ptr_t {
+								base_receiver_type = b.mod.type_store.get_ptr(base_receiver_type)
+							}
+							receiver_type = base_receiver_type
 						}
 					}
 				} else {
@@ -2988,18 +3079,18 @@ pub fn (mut b Builder) build_fn_signatures(file ast.File) {
 			}
 
 			// Map parameter types from declarations
-			// For struct types (like string), pass as pointers to match ARM64 ABI
-			// where large structs (>16 bytes) are passed by reference
 			for param in stmt.typ.params {
-				param_type := b.ast_type_to_ssa(param.typ)
-				// Check if this is a struct type that should be passed by reference
-				type_info := b.mod.type_store.types[param_type]
-				if type_info.kind == .struct_t {
-					// Struct types are passed as pointers
-					param_types << b.mod.type_store.get_ptr(param_type)
-				} else {
-					param_types << param_type
+				mut param_type := b.ast_type_to_ssa(param.typ)
+				if param_type == 0 {
+					param_type = i64_t
 				}
+				if param.is_mut && param_type > 0 && param_type < b.mod.type_store.types.len {
+					type_info := b.mod.type_store.types[param_type]
+					if type_info.kind != .ptr_t {
+						param_type = b.mod.type_store.get_ptr(param_type)
+					}
+				}
+				param_types << param_type
 			}
 
 			// Create Function Skeleton
@@ -4246,7 +4337,6 @@ fn (mut b Builder) build_fn(decl ast.FnDecl, fn_id int) {
 	i32_t := b.mod.type_store.get_int(64)
 
 	// Handle method receiver as first parameter
-	// Note: receivers are always passed as pointers internally
 	if decl.is_method {
 		receiver := decl.receiver
 		mut receiver_type := i32_t
@@ -4255,8 +4345,11 @@ fn (mut b Builder) build_fn(decl ast.FnDecl, fn_id int) {
 		if receiver.typ is ast.Ident {
 			struct_type_name = receiver.typ.name
 			if struct_t := b.get_struct_type_id(receiver.typ.name) {
-				// Always use pointer for receiver (structs are passed by reference)
-				receiver_type = b.mod.type_store.get_ptr(struct_t)
+				receiver_type = if receiver.is_mut {
+					b.mod.type_store.get_ptr(struct_t)
+				} else {
+					struct_t
+				}
 			} else if receiver.typ.name.starts_with('Array_') {
 				// Transformer-generated specializations like `Array_int` use the
 				// runtime `array` layout at codegen time.
@@ -4309,7 +4402,18 @@ fn (mut b Builder) build_fn(decl ast.FnDecl, fn_id int) {
 						}
 					}
 				}
-				else {}
+				else {
+					mut base_receiver_type := b.ast_type_to_ssa(receiver.typ)
+					if base_receiver_type > 0 && base_receiver_type < b.mod.type_store.types.len
+						&& receiver.is_mut
+						&& b.mod.type_store.types[base_receiver_type].kind != .ptr_t {
+						base_receiver_type = b.mod.type_store.get_ptr(base_receiver_type)
+					}
+					if base_receiver_type != 0 {
+						receiver_type = base_receiver_type
+					}
+					struct_type_name = b.get_receiver_type_name(receiver.typ)
+				}
 			}
 		}
 
@@ -4336,15 +4440,15 @@ fn (mut b Builder) build_fn(decl ast.FnDecl, fn_id int) {
 	// FIX: Access params via decl.typ.params
 	for _, param in decl.typ.params {
 		// Determine actual parameter type from declaration.
-		// Struct parameters are passed as pointers to match signature lowering.
 		mut declared_param_type := b.ast_type_to_ssa(param.typ)
 		if declared_param_type == 0 {
 			declared_param_type = i32_t
 		}
 		mut param_type := declared_param_type
 		mut struct_type_name := ''
-		if declared_param_type > 0 && declared_param_type < b.mod.type_store.types.len {
-			if b.mod.type_store.types[declared_param_type].kind == .struct_t {
+		if param.is_mut && declared_param_type > 0
+			&& declared_param_type < b.mod.type_store.types.len {
+			if b.mod.type_store.types[declared_param_type].kind != .ptr_t {
 				param_type = b.mod.type_store.get_ptr(declared_param_type)
 			}
 		}
@@ -5722,12 +5826,13 @@ fn (mut b Builder) expr(node ast.Expr) ValueID {
 			return b.mod.add_value_node(.constant, i64_t, '0', 0)
 		}
 		ast.OrExpr {
-			// Or expression: expr or { fallback }
-			// For now, evaluate the main expression
-			// TODO: Add proper optional/error handling with branches
 			main_val := b.expr(node.expr)
-			// For now, just return main value - full implementation would check for error
-			// and branch to fallback block if needed
+			// Lower `expr or { ... }` to the success payload when the expression
+			// returns an option/result wrapper. We do not execute the fallback
+			// block yet, but unwrapping preserves the common success-path semantics.
+			if data_val := b.option_like_data_value(main_val) {
+				return data_val
+			}
 			return main_val
 		}
 		ast.FieldInit {
@@ -6757,10 +6862,12 @@ fn (mut b Builder) expr_if_with_guard(node ast.IfExpr, guard ast.IfGuardExpr) Va
 		rhs_val = b.expr(stmt.rhs[0])
 	}
 
-	// 2. For now, use the value directly as condition
-	// In a full optional implementation, we'd check the error flag
-	// For simplicity, we treat non-zero as success
-	cond_val := rhs_val
+	// 2. Condition: option/result guards succeed when `state == 0`.
+	// Fall back to legacy truthiness when the RHS is not option-like.
+	mut cond_val := rhs_val
+	if option_cond := b.option_like_success_condition(rhs_val) {
+		cond_val = option_cond
+	}
 
 	// 3. Create Blocks
 	then_blk := b.mod.add_block(b.cur_func, 'if.then')
@@ -6846,15 +6953,10 @@ fn (mut b Builder) expr_if_guard(node ast.IfGuardExpr) ValueID {
 	}
 
 	rhs_val := b.expr(stmt.rhs[0])
-
-	// For the condition check, we need to determine if the optional succeeded
-	// In a full implementation, this would check the error flag of the optional
-	// For now, we'll assume the value itself indicates success (non-zero = success)
-	// TODO: Proper optional type handling with error flags
-
-	// Return the condition value (will be used in branch)
-	// For now, return 1 (true) - actual unwrapping happens in expr_if when
-	// the condition is an IfGuardExpr
+	if option_cond := b.option_like_success_condition(rhs_val) {
+		return option_cond
+	}
+	// Non-option guard RHS: preserve the existing truthiness behavior.
 	return rhs_val
 }
 
@@ -6862,6 +6964,10 @@ fn (mut b Builder) expr_if_guard(node ast.IfGuardExpr) ValueID {
 // This is called after the condition check succeeds
 fn (mut b Builder) expr_if_guard_bind(node ast.IfGuardExpr, rhs_val ValueID) {
 	stmt := node.stmt
+	mut bound_val := rhs_val
+	if data_val := b.option_like_data_value(rhs_val) {
+		bound_val = data_val
+	}
 
 	// Bind each LHS variable to the unwrapped value
 	for i, lhs_expr in stmt.lhs {
@@ -6879,8 +6985,8 @@ fn (mut b Builder) expr_if_guard_bind(node ast.IfGuardExpr, rhs_val ValueID) {
 
 		name := ident.name
 
-		// Get type from RHS value
-		rhs_type := b.mod.values[rhs_val].typ
+		// Get type from RHS payload value.
+		rhs_type := b.mod.values[bound_val].typ
 		ptr_t := b.mod.type_store.get_ptr(rhs_type)
 
 		// Allocate stack slot for the variable
@@ -6889,12 +6995,46 @@ fn (mut b Builder) expr_if_guard_bind(node ast.IfGuardExpr, rhs_val ValueID) {
 		// For single-value assignment, use the rhs_val directly
 		// For multi-value (like tuple unpacking), we'd need to extract individual values
 		if i == 0 {
-			b.mod.add_instr(.store, b.cur_block, 0, [rhs_val, stack_ptr])
+			b.mod.add_instr(.store, b.cur_block, 0, [bound_val, stack_ptr])
 		}
 
 		// Register the variable
 		b.vars[name] = stack_ptr
 	}
+}
+
+fn (mut b Builder) option_like_success_condition(val ValueID) ?ValueID {
+	if val <= 0 || val >= b.mod.values.len {
+		return none
+	}
+	mut wrapped_val := val
+	mut wrapped_typ := b.mod.values[wrapped_val].typ
+	if wrapped_typ <= 0 || wrapped_typ >= b.mod.type_store.types.len {
+		return none
+	}
+	wrapped_info := b.mod.type_store.types[wrapped_typ]
+	if wrapped_info.kind == .ptr_t && wrapped_info.elem_type > 0
+		&& wrapped_info.elem_type < b.mod.type_store.types.len
+		&& b.is_option_like_type_id(wrapped_info.elem_type) {
+		wrapped_val = b.mod.add_instr(.load, b.cur_block, wrapped_info.elem_type, [
+			wrapped_val,
+		])
+		wrapped_typ = wrapped_info.elem_type
+	}
+	if !b.is_option_like_type_id(wrapped_typ) {
+		return none
+	}
+	state_idx := b.field_index_by_name(wrapped_typ, 'state')
+	if state_idx < 0 || state_idx >= b.mod.type_store.types[wrapped_typ].fields.len {
+		return none
+	}
+	state_typ := b.mod.type_store.types[wrapped_typ].fields[state_idx]
+	idx_val := b.mod.add_value_node(.constant, b.mod.type_store.get_int(32), state_idx.str(),
+		0)
+	state_val := b.mod.add_instr(.extractvalue, b.cur_block, state_typ, [wrapped_val, idx_val])
+	zero := b.mod.add_value_node(.constant, state_typ, '0', 0)
+	bool_t := b.mod.type_store.get_int(8)
+	return b.mod.add_instr(.eq, b.cur_block, bool_t, [state_val, zero])
 }
 
 fn (b Builder) branch_last_expr(stmts []ast.Stmt) ?ast.Expr {
@@ -7432,6 +7572,45 @@ fn (mut b Builder) expr_call(node ast.CallExpr) ValueID {
 			}
 		}
 		name = b.remap_missing_runtime_fn(name)
+		// Transformer can lower receiver calls as either `receiver_method(args)`
+		// or `receiver__method(args)`. Recover receiver-aware lowering when the
+		// prefix matches a local variable/receiver.
+		if !is_method_call && name.contains('_') {
+			mut recv_name := ''
+			mut method_name := ''
+			if name.contains('__') {
+				sep_idx := name.index('__') or { -1 }
+				if sep_idx > 0 && sep_idx + 2 < name.len {
+					recv_name = name[..sep_idx]
+					method_name = name[sep_idx + 2..]
+				}
+			} else {
+				sep_idx := name.index('_') or { -1 }
+				if sep_idx > 0 && sep_idx < name.len - 1 {
+					recv_name = name[..sep_idx]
+					method_name = name[sep_idx + 1..]
+				}
+			}
+			if recv_name != '' && method_name != '' && b.has_local_name(recv_name) {
+				if struct_type_name := b.get_local_struct_type(recv_name) {
+					resolved := b.resolve_receiver_method_name(struct_type_name, method_name)
+					if resolved != '' {
+						name = resolved
+						recv_ident := ast.Ident{
+							name: recv_name
+							pos:  lhs.pos
+						}
+						mut recv_val := b.expr(ast.Expr(recv_ident))
+						if recv_val != 0 {
+							recv_val = b.maybe_use_addressable_receiver(name, ast.Expr(recv_ident),
+								recv_val)
+							receiver_val = recv_val
+							is_method_call = true
+						}
+					}
+				}
+			}
+		}
 	} else if lhs is ast.SelectorExpr {
 		method_name := lhs.rhs.name
 		// Handle flag-style mutators on integer fields directly.
@@ -7487,7 +7666,8 @@ fn (mut b Builder) expr_call(node ast.CallExpr) ValueID {
 		if name == '' && lhs.lhs is ast.Ident {
 			receiver_name := lhs.lhs.name
 			// Check if receiver is C interop or a module qualifier.
-			if b.is_module_call_receiver(receiver_name) {
+			has_local_receiver := b.has_local_name(receiver_name)
+			if !has_local_receiver && b.is_module_call_receiver(receiver_name) {
 				// Module-qualified function call
 				if receiver_name == 'C' || receiver_name == 'builtin' {
 					// C interop and builtin functions don't get module prefix
@@ -7495,7 +7675,7 @@ fn (mut b Builder) expr_call(node ast.CallExpr) ValueID {
 				} else {
 					name = receiver_name + '__' + method_name
 				}
-			} else if struct_type_name := b.get_var_struct_type(receiver_name) {
+			} else if struct_type_name := b.get_local_struct_type(receiver_name) {
 				short_type_name := b.unqualified_type_name(struct_type_name)
 				// Check if this is a function pointer field call (e.g., m.key_eq_fn(args))
 				fn_ptr_key := '${short_type_name}.${method_name}'
@@ -8135,6 +8315,44 @@ fn (mut b Builder) expr_call_or_cast(node ast.CallOrCastExpr) ValueID {
 			}
 		}
 		name = b.remap_missing_runtime_fn(name)
+		// Transformer can lower receiver calls as either `receiver_method(arg)`
+		// or `receiver__method(arg)`. Recover receiver-aware lowering for locals.
+		if !is_method_call && name.contains('_') {
+			mut recv_name := ''
+			mut method_name := ''
+			if name.contains('__') {
+				sep_idx := name.index('__') or { -1 }
+				if sep_idx > 0 && sep_idx + 2 < name.len {
+					recv_name = name[..sep_idx]
+					method_name = name[sep_idx + 2..]
+				}
+			} else {
+				sep_idx := name.index('_') or { -1 }
+				if sep_idx > 0 && sep_idx < name.len - 1 {
+					recv_name = name[..sep_idx]
+					method_name = name[sep_idx + 1..]
+				}
+			}
+			if recv_name != '' && method_name != '' && b.has_local_name(recv_name) {
+				if struct_type_name := b.get_local_struct_type(recv_name) {
+					resolved := b.resolve_receiver_method_name(struct_type_name, method_name)
+					if resolved != '' {
+						name = resolved
+						recv_ident := ast.Ident{
+							name: recv_name
+							pos:  node.lhs.pos
+						}
+						mut recv_val := b.expr(ast.Expr(recv_ident))
+						if recv_val != 0 {
+							recv_val = b.maybe_use_addressable_receiver(name, ast.Expr(recv_ident),
+								recv_val)
+							receiver_val = recv_val
+							is_method_call = true
+						}
+					}
+				}
+			}
+		}
 	} else if node.lhs is ast.SelectorExpr {
 		method_name := node.lhs.rhs.name
 		// Handle flag-style mutators on integer fields directly.
@@ -8187,13 +8405,14 @@ fn (mut b Builder) expr_call_or_cast(node ast.CallOrCastExpr) ValueID {
 		// Check if this is a method call (receiver.method()) or C.func()
 		if name == '' && node.lhs.lhs is ast.Ident {
 			receiver_name := node.lhs.lhs.name
-			if b.is_module_call_receiver(receiver_name) {
+			has_local_receiver := b.has_local_name(receiver_name)
+			if !has_local_receiver && b.is_module_call_receiver(receiver_name) {
 				if receiver_name == 'C' || receiver_name == 'builtin' {
 					name = method_name
 				} else {
 					name = receiver_name + '__' + method_name
 				}
-			} else if struct_type_name := b.get_var_struct_type(receiver_name) {
+			} else if struct_type_name := b.get_local_struct_type(receiver_name) {
 				short_type_name := b.unqualified_type_name(struct_type_name)
 				i32_t := b.mod.type_store.get_int(64)
 				// Check if this is a function pointer field call (e.g., m.hash_fn(args))
