@@ -384,6 +384,11 @@ fn (mut g Gen) gen_func(func mir.Function) {
 				g.emit(asm_ldr_imm(Reg(10), Reg(9), u32(field_idx)))
 				g.emit_str_reg_offset(10, 29, offset + field_idx * 8)
 			}
+			// Large/indirect params are represented as addresses in registers.
+			// Materialize the local spill address for any register-allocated uses.
+			if reg := g.reg_map[pid] {
+				g.emit_add_fp_imm(reg, offset)
+			}
 		} else if reg := g.reg_map[pid] {
 			if reg != src_reg {
 				g.emit_mov_reg(reg, src_reg)
@@ -956,7 +961,6 @@ fn (mut g Gen) gen_instr(val_id int) {
 					scale = elem_size
 				}
 			}
-
 			// Ensure index load doesn't clobber base if base is 8
 			idx_scratch := if base_ptr_reg == 8 { 9 } else { 8 }
 			idx_reg := g.get_operand_reg(idx_id, idx_scratch)

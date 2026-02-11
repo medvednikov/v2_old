@@ -589,6 +589,10 @@ fn (b &Builder) is_zero_const(val_id ValueID) bool {
 }
 
 fn (b &Builder) is_module_call_receiver(name string) bool {
+	// Local variables should win over fallback module-name heuristics.
+	if name in b.vars || name in b.var_types || name in b.var_struct_types {
+		return false
+	}
 	if name in ['C', 'builtin'] {
 		return true
 	}
@@ -616,13 +620,14 @@ fn (b &Builder) is_module_call_receiver(name string) bool {
 	// Fallback for frequently used stdlib module qualifiers in partially initialized envs.
 	return name in ['strconv', 'math', 'os', 'strings', 'hash', 'time', 'rand', 'sync', 'runtime',
 		'bits', 'encoding', 'mem', 'pref', 'cmdline', 'term', 'ssa', 'optimize', 'ast', 'abi',
-		'token', 'types', 'parser', 'scanner', 'builder', 'c', 'cleanc', 'x64', 'arm64', 'mir',
-		'insel', 'util']
+		'token', 'types', 'parser', 'scanner', 'builder', 'cleanc', 'x64', 'arm64', 'mir', 'insel',
+		'util']
 }
 
 fn (mut b Builder) adjust_map_runtime_call_args(name string, mut args []ValueID) {
-	is_new_map_init_noscan := name == 'new_map_init_noscan_value'
-		|| name.ends_with('__new_map_init_noscan_value')
+	canonical_name := if name.starts_with('builtin__') { name['builtin__'.len..] } else { name }
+	is_new_map_init_noscan := canonical_name == 'new_map_init_noscan_value'
+		|| canonical_name.ends_with('__new_map_init_noscan_value')
 	if is_new_map_init_noscan && args.len >= 9 {
 		if b.is_zero_const(args[0]) && b.is_zero_const(args[1]) && b.is_zero_const(args[2])
 			&& b.is_zero_const(args[3]) {
@@ -642,14 +647,15 @@ fn (mut b Builder) adjust_map_runtime_call_args(name string, mut args []ValueID)
 				free_fn_name = 'map_free_string'
 			}
 			i64_t := b.mod.type_store.get_int(64)
-			args[0] = b.mod.add_value_node(.func_ref, i64_t, hash_fn_name, 0)
-			args[1] = b.mod.add_value_node(.func_ref, i64_t, eq_fn_name, 0)
-			args[2] = b.mod.add_value_node(.func_ref, i64_t, clone_fn_name, 0)
-			args[3] = b.mod.add_value_node(.func_ref, i64_t, free_fn_name, 0)
+			args[0] = b.new_func_ref_value(hash_fn_name, i64_t)
+			args[1] = b.new_func_ref_value(eq_fn_name, i64_t)
+			args[2] = b.new_func_ref_value(clone_fn_name, i64_t)
+			args[3] = b.new_func_ref_value(free_fn_name, i64_t)
 		}
 		return
 	}
-	if name !in ['map__set', 'map__get', 'map__get_check', 'map__get_and_set', 'map__delete'] {
+	if canonical_name !in ['map__set', 'map__get', 'map__get_check', 'map__get_and_set',
+		'map__delete'] {
 		return
 	}
 	if args.len >= 1 {
@@ -705,7 +711,7 @@ fn (mut b Builder) adjust_map_runtime_call_args(name string, mut args []ValueID)
 			args[1] = b.box_call_arg_as_ptr(args[1])
 		}
 	}
-	if name in ['map__set', 'map__get_and_set'] && args.len >= 3 {
+	if canonical_name in ['map__set', 'map__get_and_set'] && args.len >= 3 {
 		// Runtime map helpers receive a pointer to value bytes.
 		// For regular call sites we pass &value (so pointer-typed values are copied by value).
 		// Internal builtin map routines already pass raw value-byte pointers.
@@ -761,6 +767,11 @@ fn (mut b Builder) adjust_map_runtime_call_args(name string, mut args []ValueID)
 			args[2] = b.box_call_arg_as_ptr(args[2])
 		}
 	}
+}
+
+fn (mut b Builder) new_func_ref_value(name string, typ TypeID) ValueID {
+	resolved := b.remap_missing_runtime_fn(name)
+	return b.mod.add_value_node(.func_ref, typ, resolved, 0)
 }
 
 fn (mut b Builder) remap_missing_runtime_fn(name string) string {
@@ -836,7 +847,123 @@ fn (mut b Builder) remap_missing_runtime_fn(name string) string {
 		b.generate_fd_macro_stub(stub_name, name == 'FD_ISSET')
 		return stub_name
 	}
+	if resolved := b.resolve_existing_runtime_symbol(name) {
+		return resolved
+	}
 	return name
+}
+
+fn lowercase_receiver_segment(name string) string {
+	if name == '' || !name.contains('__') {
+		return ''
+	}
+	mut module_name := ''
+	mut recv_and_rest := name
+	first_sep := recv_and_rest.index('__') or { return '' }
+	after_first := recv_and_rest[first_sep + 2..]
+	if after_first.contains('__') {
+		module_name = recv_and_rest[..first_sep]
+		recv_and_rest = after_first
+	}
+	if !recv_and_rest.contains('__') {
+		return ''
+	}
+	recv_name := recv_and_rest.all_before('__')
+	recv_lower := recv_name.to_lower()
+	if recv_lower == recv_name {
+		return ''
+	}
+	method_rest := recv_and_rest.all_after('__')
+	if module_name != '' {
+		return '${module_name}__${recv_lower}__${method_rest}'
+	}
+	return '${recv_lower}__${method_rest}'
+}
+
+fn (b &Builder) function_has_body(name string) bool {
+	fn_idx := b.find_function(name)
+	return fn_idx >= 0 && fn_idx < b.mod.funcs.len && b.mod.funcs[fn_idx].blocks.len > 0
+}
+
+fn (b &Builder) resolve_existing_runtime_symbol(name string) ?string {
+	if name == '' || !name.contains('__') {
+		return none
+	}
+	mut candidates := []string{}
+	candidates << name
+	if !name.starts_with('builtin__') {
+		candidates << 'builtin__${name}'
+	} else {
+		short_name := name['builtin__'.len..]
+		if short_name != '' {
+			candidates << short_name
+		}
+	}
+	lowered := lowercase_receiver_segment(name)
+	if lowered != '' {
+		candidates << lowered
+	}
+	if !name.starts_with('builtin__') {
+		prefixed := 'builtin__${name}'
+		lowered_prefixed := lowercase_receiver_segment(prefixed)
+		if lowered_prefixed != '' {
+			candidates << lowered_prefixed
+		}
+	} else {
+		short_name := name['builtin__'.len..]
+		lowered_short := lowercase_receiver_segment(short_name)
+		if lowered_short != '' {
+			candidates << lowered_short
+		}
+	}
+
+	mut seen := map[string]bool{}
+	for candidate in candidates {
+		if candidate == '' || map_has_key_bool(seen, candidate) {
+			continue
+		}
+		seen[candidate] = true
+		if b.function_has_body(candidate) {
+			return candidate
+		}
+	}
+
+	seen = map[string]bool{}
+	for candidate in candidates {
+		if candidate == '' || map_has_key_bool(seen, candidate) {
+			continue
+		}
+		seen[candidate] = true
+		if map_has_key_type_id(b.func_ret_types, candidate) {
+			return candidate
+		}
+	}
+
+	// Deterministic fallback for early references when declarations/bodies are not
+	// registered yet. Keep receiver casing and builtin namespace canonical.
+	if name.starts_with('Array__') || name.starts_with('Map__') || name.starts_with('String__') {
+		lowered_name := lowercase_receiver_segment(name)
+		if lowered_name != '' {
+			return lowered_name
+		}
+	}
+	if name.starts_with('map__') || name.starts_with('DenseArray__') {
+		return 'builtin__${name}'
+	}
+
+	return none
+}
+
+fn (mut b Builder) normalize_runtime_symbol_values() {
+	for i, val in b.mod.values {
+		if val.kind !in [.unknown, .func_ref] || val.name == '' || !val.name.contains('__') {
+			continue
+		}
+		resolved := b.remap_missing_runtime_fn(val.name)
+		if resolved != '' && resolved != val.name {
+			b.mod.values[i].name = resolved
+		}
+	}
 }
 
 fn (b &Builder) resolve_receiver_method_name(recv_name string, mangled_method string) string {
@@ -1391,7 +1518,8 @@ fn (mut b Builder) coerce_value_to_type(val ValueID, target_type TypeID) ValueID
 }
 
 fn (mut b Builder) call_str_helper_if_exists(name string, val ValueID, string_ptr_t TypeID) ?ValueID {
-	fn_idx := b.find_function(name)
+	resolved_name := b.remap_missing_runtime_fn(name)
+	fn_idx := b.find_function(resolved_name)
 	if fn_idx < 0 || fn_idx >= b.mod.funcs.len {
 		return none
 	}
@@ -1407,7 +1535,7 @@ fn (mut b Builder) call_str_helper_if_exists(name string, val ValueID, string_pt
 	if ret_typ <= 0 || ret_typ >= b.mod.type_store.types.len {
 		return none
 	}
-	fn_val := b.mod.add_value_node(.unknown, 0, name, 0)
+	fn_val := b.mod.add_value_node(.unknown, 0, resolved_name, 0)
 	call_res := b.mod.add_instr(.call, b.cur_block, ret_typ, [fn_val, arg_val])
 	return b.coerce_merge_value_to_type(call_res, string_ptr_t)
 }
@@ -2814,6 +2942,10 @@ pub fn (mut b Builder) build_all(files []ast.File) {
 	}
 	// Phase 4: Lower global/const initializers that need runtime setup.
 	b.build_global_init_function()
+	// Phase 5: Canonicalize call/function-ref symbol names after all function
+	// bodies are present, so cross-module runtime helpers resolve consistently
+	// across all SSA backends.
+	b.normalize_runtime_symbol_values()
 }
 
 // build_types registers struct types, globals, enums from a single file
@@ -3103,6 +3235,7 @@ pub fn (mut b Builder) build(file ast.File) {
 	b.build_fn_signatures(file)
 	b.build_fn_bodies(file)
 	b.build_global_init_function()
+	b.normalize_runtime_symbol_values()
 }
 
 fn (mut b Builder) build_global_init_function() {
@@ -4289,6 +4422,29 @@ fn (mut b Builder) build_fn(decl ast.FnDecl, fn_id int) {
 		if struct_type_name != '' {
 			b.var_struct_types[receiver.name] = struct_type_name
 		}
+		// Track receiver array element type so indexing uses the right element width.
+		if recv_t := b.lookup_var_type_from_env(receiver.name) {
+			if elem_t := b.array_elem_type_from_types_type(recv_t) {
+				b.var_array_elem_types[receiver.name] = elem_t
+			}
+		}
+		if receiver.name !in b.var_array_elem_types && receiver.typ is ast.Type {
+			match receiver.typ {
+				ast.ArrayType {
+					elem_t := b.ast_type_to_ssa(receiver.typ.elem_type)
+					if elem_t > 0 {
+						b.var_array_elem_types[receiver.name] = elem_t
+					}
+				}
+				ast.ArrayFixedType {
+					elem_t := b.ast_type_to_ssa(receiver.typ.elem_type)
+					if elem_t > 0 {
+						b.var_array_elem_types[receiver.name] = elem_t
+					}
+				}
+				else {}
+			}
+		}
 	}
 
 	// FIX: Access params via decl.typ.params
@@ -4340,6 +4496,29 @@ fn (mut b Builder) build_fn(decl ast.FnDecl, fn_id int) {
 
 		// 4. Register variable
 		b.vars[param.name] = stack_ptr
+		// Track parameter array element type so `param[i]` is typed correctly in SSA.
+		if param_t := b.lookup_var_type_from_env(param.name) {
+			if elem_t := b.array_elem_type_from_types_type(param_t) {
+				b.var_array_elem_types[param.name] = elem_t
+			}
+		}
+		if param.name !in b.var_array_elem_types && param.typ is ast.Type {
+			match param.typ {
+				ast.ArrayType {
+					elem_t := b.ast_type_to_ssa(param.typ.elem_type)
+					if elem_t > 0 {
+						b.var_array_elem_types[param.name] = elem_t
+					}
+				}
+				ast.ArrayFixedType {
+					elem_t := b.ast_type_to_ssa(param.typ.elem_type)
+					if elem_t > 0 {
+						b.var_array_elem_types[param.name] = elem_t
+					}
+				}
+				else {}
+			}
+		}
 		if param.typ is ast.Type {
 			match param.typ {
 				ast.MapType {
@@ -5852,12 +6031,12 @@ fn (mut b Builder) expr_ident(node ast.Ident) ValueID {
 			fn_name := b.resolve_method_fn_name(concrete_name, method_name)
 			if fn_name != '' {
 				i64_t := b.mod.type_store.get_int(64)
-				return b.mod.add_value_node(.func_ref, i64_t, fn_name, 0)
+				return b.new_func_ref_value(fn_name, i64_t)
 			}
 		} else if method_name == 'type_name' && concrete_name != '' {
 			b.generate_ierror_type_name_stub(node.name, concrete_name)
 			i64_t := b.mod.type_store.get_int(64)
-			return b.mod.add_value_node(.func_ref, i64_t, node.name, 0)
+			return b.new_func_ref_value(node.name, i64_t)
 		}
 	}
 	ptr := b.addr(ast.Expr(node))
@@ -5872,7 +6051,7 @@ fn (mut b Builder) expr_ident(node ast.Ident) ValueID {
 	// Function value used as an expression (e.g. map hash/eq callback args).
 	if map_has_key_type_id(b.func_ret_types, node.name) || b.find_function(node.name) >= 0 {
 		i64_t := b.mod.type_store.get_int(64)
-		return b.mod.add_value_node(.func_ref, i64_t, node.name, 0)
+		return b.new_func_ref_value(node.name, i64_t)
 	}
 
 	i64_t := b.mod.type_store.get_int(64)
@@ -8963,10 +9142,10 @@ fn (mut b Builder) emit_new_map_value_with_sizes(key_bytes int, value_bytes int,
 	key_bytes_val := b.mod.add_value_node(.constant, i64_t, key_bytes.str(), 0)
 	value_bytes_val := b.mod.add_value_node(.constant, i64_t, value_bytes.str(), 0)
 	// Pass function symbols as function references so native backends materialize addresses.
-	hash_fn := b.mod.add_value_node(.func_ref, i64_t, hash_fn_name, 0)
-	eq_fn := b.mod.add_value_node(.func_ref, i64_t, eq_fn_name, 0)
-	clone_fn := b.mod.add_value_node(.func_ref, i64_t, clone_fn_name, 0)
-	free_fn := b.mod.add_value_node(.func_ref, i64_t, free_fn_name, 0)
+	hash_fn := b.new_func_ref_value(hash_fn_name, i64_t)
+	eq_fn := b.new_func_ref_value(eq_fn_name, i64_t)
+	clone_fn := b.new_func_ref_value(clone_fn_name, i64_t)
+	free_fn := b.new_func_ref_value(free_fn_name, i64_t)
 	return b.mod.add_instr(.call, b.cur_block, map_t, [new_map_fn, key_bytes_val, value_bytes_val,
 		hash_fn, eq_fn, clone_fn, free_fn])
 }
@@ -9002,7 +9181,19 @@ fn (b &Builder) type_size_from_ssa_type(type_id TypeID) int {
 			} else {
 				mut total := 0
 				for field_t in t.fields {
-					total += b.type_size_from_ssa_type(field_t)
+					mut field_size := b.type_size_from_ssa_type(field_t)
+					if field_size <= 0 {
+						field_size = 8
+					}
+					// Keep struct layout consistent with native backends: align each
+					// field slot to 8 bytes on 64-bit targets.
+					if total % 8 != 0 {
+						total = (total + 7) & ~7
+					}
+					total += field_size
+				}
+				if total % 8 != 0 {
+					total = (total + 7) & ~7
 				}
 				if total > 0 {
 					total
@@ -9137,7 +9328,8 @@ fn (mut b Builder) emit_runtime_map_set(map_ptr ValueID, key_val ValueID, val_va
 			val_arg = value_ptr
 		}
 	}
-	map_set_fn := b.mod.add_value_node(.unknown, 0, 'map__set', 0)
+	map_set_name := b.remap_missing_runtime_fn('map__set')
+	map_set_fn := b.mod.add_value_node(.unknown, 0, map_set_name, 0)
 	b.mod.add_instr(.call, b.cur_block, 0, [map_set_fn, map_arg, key_arg, val_arg])
 }
 
@@ -9165,7 +9357,8 @@ fn (mut b Builder) emit_runtime_map_get(map_ptr ValueID, key_val ValueID, value_
 	out_ptr := b.mod.add_instr(.alloca, b.cur_block, out_ptr_t, [])
 	zero := b.mod.add_value_node(.constant, i64_t, '0', 0)
 	b.mod.add_instr(.store, b.cur_block, 0, [zero, out_ptr])
-	map_get_fn := b.mod.add_value_node(.unknown, 0, 'map__get', 0)
+	map_get_name := b.remap_missing_runtime_fn('map__get')
+	map_get_fn := b.mod.add_value_node(.unknown, 0, map_get_name, 0)
 	raw_ptr := b.mod.add_instr(.call, b.cur_block, voidptr_t, [map_get_fn, map_arg, key_arg, out_ptr])
 	typed_ptr := b.mod.add_instr(.bitcast, b.cur_block, out_ptr_t, [raw_ptr])
 	return b.mod.add_instr(.load, b.cur_block, out_type, [typed_ptr])
@@ -9195,7 +9388,8 @@ fn (mut b Builder) emit_runtime_map_get_ptr(map_ptr ValueID, key_val ValueID, va
 	out_ptr := b.mod.add_instr(.alloca, b.cur_block, out_ptr_t, [])
 	zero := b.mod.add_value_node(.constant, i64_t, '0', 0)
 	b.mod.add_instr(.store, b.cur_block, 0, [zero, out_ptr])
-	map_get_fn := b.mod.add_value_node(.unknown, 0, 'map__get', 0)
+	map_get_name := b.remap_missing_runtime_fn('map__get')
+	map_get_fn := b.mod.add_value_node(.unknown, 0, map_get_name, 0)
 	raw_ptr := b.mod.add_instr(.call, b.cur_block, voidptr_t, [map_get_fn, map_arg, key_arg, out_ptr])
 	return b.mod.add_instr(.bitcast, b.cur_block, out_ptr_t, [raw_ptr])
 }
@@ -10014,7 +10208,7 @@ fn (mut b Builder) expr_interface_box(iface_name string, expr ast.Expr) ValueID 
 		}
 		method_field_t := iface_info.fields[method_idx]
 		method_idx_val := b.mod.add_value_node(.constant, i32_t, method_idx.str(), 0)
-		fn_val := b.mod.add_value_node(.func_ref, method_field_t, fn_name, 0)
+		fn_val := b.new_func_ref_value(fn_name, method_field_t)
 		iface_val = b.mod.add_instr(.insertvalue, b.cur_block, iface_type, [iface_val, fn_val,
 			method_idx_val])
 	}
