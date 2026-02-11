@@ -87,7 +87,7 @@ pub fn (mut b Builder) build(files []string) {
 
 	// Transform AST (flag enum desugaring, etc.)
 	transform_start := sw.elapsed()
-	mut trans := transformer.Transformer.new(b.files, b.env)
+	mut trans := transformer.Transformer.new_with_pref(b.files, b.env, b.pref)
 	b.files = trans.transform_files(b.files)
 	transform_time := time.Duration(sw.elapsed() - transform_start)
 	print_time('Transform', transform_time)
@@ -247,7 +247,11 @@ fn (mut b Builder) gen_ssa_c() {
 	print_time('SSA Build', time.Duration(sw.elapsed() - stage_start))
 
 	stage_start = sw.elapsed()
-	if os.getenv('V2_SSA_OPT') != '0' {
+	mut use_ssa_opt := os.getenv('V2_SSA_OPT') != '0'
+	if b.is_cmd_v2_self_build() {
+		use_ssa_opt = false
+	}
+	if use_ssa_opt {
 		optimize.optimize(mut mod)
 	}
 	print_time('SSA Optimize', time.Duration(sw.elapsed() - stage_start))

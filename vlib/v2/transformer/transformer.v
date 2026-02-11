@@ -3,7 +3,9 @@
 // that can be found in the LICENSE file.
 module transformer
 
+import os
 import v2.ast
+import v2.pref
 import v2.token
 import v2.types
 
@@ -12,7 +14,8 @@ import v2.types
 // transformation logic across multiple backends (SSA, cleanc, etc.)
 pub struct Transformer {
 mut:
-	env &types.Environment
+	pref &pref.Preferences = unsafe { nil }
+	env  &types.Environment
 	// Current scope for type lookups (walks up scope chain)
 	scope &types.Scope = unsafe { nil }
 	// Function root scope for registering transformer-created temp variables
@@ -43,6 +46,8 @@ mut:
 	runtime_const_inits_by_mod map[string][]RuntimeConstInit
 	runtime_const_modules      []string
 	runtime_const_init_fn_name map[string]string
+	// Resolved replacement for compile-time pseudo variable @VMODROOT.
+	comptime_vmodroot string
 }
 
 // SmartcastContext holds info about a single smartcast
@@ -66,7 +71,12 @@ struct RuntimeConstInit {
 }
 
 pub fn Transformer.new(files []ast.File, env &types.Environment) &Transformer {
+	return Transformer.new_with_pref(files, env, unsafe { nil })
+}
+
+pub fn Transformer.new_with_pref(files []ast.File, env &types.Environment, p &pref.Preferences) &Transformer {
 	mut t := &Transformer{
+		pref:                        unsafe { p }
 		env:                         unsafe { env }
 		needed_str_fns:              map[string]string{}
 		needed_array_contains_fns:   map[string]ArrayMethodInfo{}
@@ -75,7 +85,65 @@ pub fn Transformer.new(files []ast.File, env &types.Environment) &Transformer {
 		runtime_const_inits_by_mod:  map[string][]RuntimeConstInit{}
 		runtime_const_init_fn_name:  map[string]string{}
 	}
+	t.comptime_vmodroot = resolve_comptime_vmodroot(files, p)
 	return t
+}
+
+fn resolve_comptime_vmodroot(files []ast.File, p &pref.Preferences) string {
+	if p != unsafe { nil } && p.vroot.len > 0 {
+		return p.vroot
+	}
+	for file in files {
+		if root := detect_vmodroot_from_path(file.name) {
+			return root
+		}
+	}
+	cwd := os.getwd()
+	if root := detect_vmodroot_from_path(cwd) {
+		return root
+	}
+	return ''
+}
+
+fn detect_vmodroot_from_path(path string) ?string {
+	if path.len == 0 {
+		return none
+	}
+	mut dir := path
+	if !os.is_abs_path(dir) {
+		cwd := os.getwd()
+		if cwd.len > 0 {
+			dir = os.join_path(cwd, dir)
+		}
+	}
+	if !os.is_dir(dir) {
+		dir = os.dir(dir)
+	}
+	for _ in 0 .. 16 {
+		if os.is_file(os.join_path(dir, 'v.mod')) {
+			return dir
+		}
+		parent := os.dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return none
+}
+
+fn quote_v_string_literal(raw string) string {
+	mut escaped := raw.replace('\\', '\\\\')
+	escaped = escaped.replace("'", "\\'")
+	return "'${escaped}'"
+}
+
+fn (t &Transformer) vmodroot_string_literal(pos token.Pos) ast.StringLiteral {
+	return ast.StringLiteral{
+		kind:  .v
+		value: quote_v_string_literal(t.comptime_vmodroot)
+		pos:   pos
+	}
 }
 
 // push_smartcast adds a new smartcast context to the stack
@@ -5531,6 +5599,9 @@ fn (mut t Transformer) transform_expr(expr ast.Expr) ast.Expr {
 			t.transform_selector_expr(expr)
 		}
 		ast.Ident {
+			if expr.name == '@VMODROOT' {
+				return ast.Expr(t.vmodroot_string_literal(expr.pos))
+			}
 			// Check for smart cast on simple identifiers (e.g., if x is Type { x })
 			if ctx := t.find_smartcast_for_expr(expr.name) {
 				return t.apply_smartcast_direct_ctx(expr, ctx)
@@ -12460,7 +12531,7 @@ fn (t &Transformer) is_string_expr(expr ast.Expr) bool {
 		// Check for comptime string identifiers like @FN, @FILE, @MOD
 		if expr.name.starts_with('@') {
 			return expr.name in ['@FN', '@FILE', '@MOD', '@STRUCT', '@METHOD', '@LOCATION',
-				'@FUNCTION']
+				'@FUNCTION', '@VMODROOT']
 		}
 		// Check if variable type is string via scope lookup
 		var_type_name := t.get_var_type_name(expr.name)
@@ -12970,6 +13041,11 @@ fn (mut t Transformer) transform_comptime_expr(expr ast.ComptimeExpr) ast.Expr {
 	inner := expr.expr
 	if inner is ast.IfExpr {
 		return t.eval_comptime_if(inner)
+	}
+	if inner is ast.Ident {
+		if inner.name in ['VMODROOT', '@VMODROOT'] {
+			return ast.Expr(t.vmodroot_string_literal(expr.pos))
+		}
 	}
 	// For other comptime expressions, just return them transformed
 	return ast.ComptimeExpr{

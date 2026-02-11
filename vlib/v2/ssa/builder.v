@@ -63,6 +63,8 @@ mut:
 	// Expression type tracking (v2.types integration)
 	var_types      map[string]types.Type // Variable name -> v2.types.Type
 	func_ret_types map[string]TypeID     // Function name -> return TypeID
+	// Guard against pathological recursive type lowering.
+	type_to_ssa_depth int
 
 	// Function pointer field support
 	fn_type_aliases map[string]bool // Type names that are function types (e.g., MapEqFn)
@@ -2404,8 +2406,37 @@ fn (b &Builder) get_var_struct_type(var_name string) ?string {
 	return none
 }
 
+fn (mut b Builder) type_to_ssa_fallback(t types.Type) TypeID {
+	match t {
+		types.Pointer {
+			// Recursive aliases commonly represent opaque C pointers.
+			return b.mod.type_store.get_ptr(b.mod.type_store.get_int(8))
+		}
+		types.String {
+			if string_t := b.get_struct_type_id('string') {
+				return string_t
+			}
+		}
+		types.Map {
+			if map_t := b.get_struct_type_id('map') {
+				return map_t
+			}
+		}
+		else {}
+	}
+	return b.mod.type_store.get_int(64)
+}
+
 // Convert v2.types.Type to SSA TypeID
 fn (mut b Builder) type_to_ssa(t types.Type) TypeID {
+	b.type_to_ssa_depth++
+	defer {
+		b.type_to_ssa_depth--
+	}
+	// Prevent unbounded recursion on cyclic alias/pointer type graphs.
+	if b.type_to_ssa_depth > 512 {
+		return b.type_to_ssa_fallback(t)
+	}
 	match t {
 		types.Primitive {
 			if t.props.has(.integer) {
@@ -2486,6 +2517,17 @@ fn (mut b Builder) type_to_ssa(t types.Type) TypeID {
 			return 0
 		}
 		types.Alias {
+			if t.base_type is types.Alias {
+				if t.base_type.name == t.name {
+					return b.type_to_ssa_fallback(t)
+				}
+			} else if t.base_type is types.Pointer {
+				if t.base_type.base_type is types.Alias {
+					if t.base_type.base_type.name == t.name {
+						return b.type_to_ssa_fallback(t.base_type)
+					}
+				}
+			}
 			return b.type_to_ssa(t.base_type)
 		}
 		types.Char {
