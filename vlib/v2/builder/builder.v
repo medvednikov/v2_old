@@ -303,54 +303,13 @@ fn (mut b Builder) gen_ssa_c() {
 	}
 	cc_res := os.execute(cc_cmd)
 	if cc_res.exit_code != 0 {
-		eprintln('warning: ssa c backend compilation failed, falling back to cleanc backend')
-		ssa_snapshot := output_name + '.ssa.c'
-		os.cp(c_file, ssa_snapshot) or {}
+		eprintln('error: ssa c backend compilation failed')
 		lines := cc_res.output.split_into_lines()
 		limit := if lines.len < 20 { lines.len } else { 20 }
 		for line in lines[..limit] {
 			eprintln(line)
 		}
-		mut fallback_args := []string{}
-		fallback_args << os.quoted_path(os.args[0])
-		fallback_args << '-backend cleanc'
-		fallback_args << '-nomarkused'
-		fallback_args << '-nocache'
-		if b.pref.show_cc {
-			fallback_args << '-showcc'
-		}
-		if b.pref.stats {
-			fallback_args << '-stats'
-		}
-		if b.pref.print_parsed_files {
-			fallback_args << '-print-parsed-files'
-		}
-		if b.pref.skip_builtin {
-			fallback_args << '--skip-builtin'
-		}
-		if b.pref.skip_imports {
-			fallback_args << '--skip-imports'
-		}
-		if b.pref.skip_type_check {
-			fallback_args << '--skip-type-check'
-		}
-		if output_name.len > 0 {
-			fallback_args << '-o ${os.quoted_path(output_name)}'
-		}
-		for user_file in b.user_files {
-			fallback_args << os.quoted_path(user_file)
-		}
-		fallback_cmd := fallback_args.join(' ')
-		fallback_res := os.execute(fallback_cmd)
-		if fallback_res.exit_code != 0 {
-			eprintln('error: cleanc fallback failed')
-			eprintln(fallback_res.output)
-			exit(1)
-		}
-		if fallback_res.output.len > 0 {
-			println(fallback_res.output)
-		}
-		return
+		exit(1)
 	}
 	print_time('CC', time.Duration(sw.elapsed() - cc_start))
 
