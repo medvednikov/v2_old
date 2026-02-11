@@ -259,12 +259,13 @@ fn (mut g Gen) gen_func(func mir.Function) {
 
 			if instr.op == .inline_string_init {
 				// String struct needs 24 bytes (str ptr + len + is_lit)
+				// Plus 8 bytes for the result pointer, stored separately
+				// so that store_reg_to_val doesn't overwrite field 0.
 				slot_offset = (slot_offset + 15) & ~0xF
-				slot_offset += 24
+				slot_offset += 24 // struct data
+				slot_offset += 8 // pointer slot (separate from struct)
 				g.stack_map[val_id] = -slot_offset
-				// Keep following scalar slots from overlapping the base field.
-				slot_offset += 8
-				continue // Don't allocate another 8 bytes below
+				continue
 			}
 
 			if instr.op == .insertvalue {
@@ -1497,23 +1498,25 @@ fn (mut g Gen) gen_instr(val_id int) {
 			len_id := instr.operands[1]
 			is_lit_id := instr.operands[2]
 
-			// Get base pointer for this value's stack slot
+			// stack_map[val_id] points to the 8-byte pointer slot.
+			// The 24-byte struct data lives right above it (at +8).
 			base_offset := g.stack_map[val_id]
+			struct_offset := base_offset + 8
 
 			// Store str field (offset 0)
 			g.load_val_to_reg(8, str_ptr_id)
-			g.emit_str_reg_offset(8, 29, base_offset)
+			g.emit_str_reg_offset(8, 29, struct_offset)
 
 			// Store len field (offset 8)
 			g.load_val_to_reg(9, len_id)
-			g.emit_str_reg_offset(9, 29, base_offset + 8)
+			g.emit_str_reg_offset(9, 29, struct_offset + 8)
 
 			// Store is_lit field (offset 16)
 			g.load_val_to_reg(10, is_lit_id)
-			g.emit_str_reg_offset(10, 29, base_offset + 16)
+			g.emit_str_reg_offset(10, 29, struct_offset + 16)
 
-			// Return pointer to struct (base address)
-			g.emit_add_fp_imm(8, base_offset) // x8 = fp + offset
+			// Return pointer to struct (stored at base_offset, separate from struct data)
+			g.emit_add_fp_imm(8, struct_offset) // x8 = fp + struct_offset
 			g.store_reg_to_val(8, val_id)
 		}
 		.extractvalue {
