@@ -10,7 +10,6 @@ fn (mut b Builder) parse_files(files []string) []ast.File {
 	mut parser_reused := parser.Parser.new(b.pref)
 	mut ast_files := []ast.File{}
 	skip_builtin := b.pref.skip_builtin
-	unsafe { C.printf(c'DBG parse_files: skip_builtin=%d core_cached_module_paths.len=%d files.len=%d vroot=%s\n', int(skip_builtin), core_cached_module_paths.len, files.len, b.pref.vroot.str) }
 	mut use_core_headers := false
 	if !skip_builtin {
 		use_core_headers = b.can_use_cached_core_headers()
@@ -22,12 +21,9 @@ fn (mut b Builder) parse_files(files []string) []ast.File {
 		if use_core_headers {
 			ast_files << parser_reused.parse_files(b.core_cached_parse_paths(), mut b.file_set)
 		} else {
-			for mi, module_path in core_cached_module_paths {
-				unsafe { C.printf(c'DBG core[%d] getting vlib path for: %s\n', mi, module_path.str) }
+			for module_path in core_cached_module_paths {
 				vlib_path := b.pref.get_vlib_module_path(module_path)
-				unsafe { C.printf(c'DBG core[%d] vlib_path: %s\n', mi, vlib_path.str) }
 				v_files := get_v_files_from_dir(vlib_path)
-				unsafe { C.printf(c'DBG core module: %s -> %s (%d files)\n', module_path.str, vlib_path.str, v_files.len) }
 				ast_files << parser_reused.parse_files(v_files, mut
 					b.file_set)
 			}

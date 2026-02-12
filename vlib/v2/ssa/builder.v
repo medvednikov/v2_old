@@ -5178,7 +5178,6 @@ fn (mut b Builder) generate_array_eq_stub() {
 fn (mut b Builder) build_fn(decl ast.FnDecl, fn_id int) {
 	b.cur_func = fn_id
 	b.cur_func_name = decl.name
-	unsafe { C.printf(c'DBG build_fn: %s\n', decl.name.str) }
 	b.vars.clear()
 	b.var_struct_types.clear()
 	b.var_array_sizes.clear()
@@ -5643,14 +5642,6 @@ fn (mut b Builder) stmt(node ast.Stmt) {
 		ast.AssignStmt {
 			// x := 10 or x = 10
 			// 1. Calc RHS
-			if node.lhs.len == 1 {
-				lhs0_ := node.lhs[0]
-				if lhs0_ is ast.Ident {
-					if lhs0_.name == 't' {
-						unsafe { C.printf(c'DBG AssignStmt_t: rhs.len=%d op=%d\n', node.rhs.len, int(node.op)) }
-					}
-				}
-			}
 			if node.rhs.len == 0 {
 				println('AssignStmt node.rhs.len == 0')
 				// println(node) // TODO: struct printing not supported in cleanc
@@ -6415,9 +6406,6 @@ fn (mut b Builder) stmt(node ast.Stmt) {
 				}
 				// Register enum value with its integer value
 				const_name := '${node.name}__${field.name}'
-				if field.name == 'key_module' || field.name == 'key_fn' {
-					unsafe { C.printf(c'DBG enum_reg: %s = %d\n', const_name.str, next_value) }
-				}
 				b.enum_values[const_name] = next_value
 				// Also register as global for native backends
 				b.mod.add_global_with_value(const_name, field_type, true, i64(next_value))
@@ -6606,13 +6594,6 @@ fn (mut b Builder) expr(node ast.Expr) ValueID {
 			return b.expr_init(node)
 		}
 		ast.SelectorExpr {
-			if node.rhs.name == 'blue' {
-				lhs_tag := if node.lhs is ast.Ident { 1 } else if node.lhs is ast.EmptyExpr { 2 } else if node.lhs is ast.SelectorExpr { 3 } else { 99 }
-				unsafe { C.printf(c'DBG expr_blue: lhs_tag=%d func=%s\n', lhs_tag, b.cur_func_name.str) }
-				if node.lhs is ast.Ident {
-					unsafe { C.printf(c'DBG expr_blue_ident: lhs_name=%s\n', node.lhs.name.str) }
-				}
-			}
 			// Check if this is an enum value access (EnumName.value)
 			if node.lhs is ast.Ident {
 				enum_name := '${node.lhs.name}__${node.rhs.name}'
@@ -6642,33 +6623,8 @@ fn (mut b Builder) expr(node ast.Expr) ValueID {
 					}
 				}
 			}
-			// Also handle CastExpr and other wrapper AST nodes for enum access
-			if node.rhs.name == 'key_module' || node.rhs.name == 'key_fn' {
-				// Print the actual LHS type tag for debugging
-				lhs_tag := if node.lhs is ast.Ident {
-					1
-				} else if node.lhs is ast.EmptyExpr {
-					2
-				} else if node.lhs is ast.SelectorExpr {
-					3
-				} else if node.lhs is ast.CastExpr {
-					4
-				} else if node.lhs is ast.CallExpr {
-					5
-				} else if node.lhs is ast.IndexExpr {
-					6
-				} else if node.lhs is ast.BasicLiteral {
-					7
-				} else {
-					99
-				}
-				unsafe { C.printf(c'DBG enum_selector_lhs: rhs=%s lhs_tag=%d\n', node.rhs.name.str, lhs_tag) }
-			}
 			// Check for enum shorthand (.value) - LHS is EmptyExpr
 			if node.lhs is ast.EmptyExpr {
-				if node.rhs.name == 'key_module' || node.rhs.name == 'key_fn' {
-					unsafe { C.printf(c'DBG enum_shorthand: .%s cur_match_type=%s\n', node.rhs.name.str, b.cur_match_type.str) }
-				}
 				if b.cur_match_type != '' {
 					enum_name := '${b.cur_match_type}__${node.rhs.name}'
 					if enum_val := b.get_enum_value(enum_name) {
@@ -6689,17 +6645,9 @@ fn (mut b Builder) expr(node ast.Expr) ValueID {
 						}
 					}
 				}
-				if node.rhs.name == 'key_module' || node.rhs.name == 'key_fn' {
-					unsafe { C.printf(c'DBG enum_shorthand_result: .%s match_count=%d matched_value=%d\n', node.rhs.name.str, match_count, matched_value) }
-				}
 				if match_count == 1 {
 					i64_t := b.mod.type_store.get_int(64)
-					val_id := b.mod.add_value_node(.constant, i64_t, '${matched_value}',
-						0)
-					if node.rhs.name == 'key_module' {
-						unsafe { C.printf(c'DBG enum_shorthand_valid: .%s val_id=%d name=%s func=%s\n', node.rhs.name.str, val_id, b.mod.values[val_id].name.str, b.cur_func_name.str) }
-					}
-					return val_id
+					return b.mod.add_value_node(.constant, i64_t, '${matched_value}', 0)
 				}
 			}
 			return b.expr_selector(node)
@@ -7012,8 +6960,22 @@ fn (mut b Builder) expr_basic_literal(node ast.BasicLiteral) ValueID {
 }
 
 fn (mut b Builder) expr_ident(node ast.Ident) ValueID {
-	if node.name.contains('key_module') {
-		unsafe { C.printf(c'DBG expr_ident: name=%s func=%s\n', node.name.str, b.cur_func_name.str) }
+	// Check if this is a module-qualified enum value (e.g., 'myenum__Color__blue')
+	if node.name.contains('__') {
+		// Try direct lookup first
+		if enum_val := b.get_enum_value(node.name) {
+			i64_t := b.mod.type_store.get_int(64)
+			return b.mod.add_value_node(.constant, i64_t, '${enum_val}', 0)
+		}
+		// Try stripping module prefix: 'myenum__Color__blue' -> 'Color__blue'
+		idx := node.name.index_u8(`_`)
+		if idx >= 0 && idx + 1 < node.name.len && node.name[idx + 1] == `_` {
+			short_name := node.name[idx + 2..]
+			if enum_val := b.get_enum_value(short_name) {
+				i64_t := b.mod.type_store.get_int(64)
+				return b.mod.add_value_node(.constant, i64_t, '${enum_val}', 0)
+			}
+		}
 	}
 	if node.name.starts_with('__type_id_') {
 		type_name := node.name['__type_id_'.len..]

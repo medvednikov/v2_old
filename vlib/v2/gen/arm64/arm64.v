@@ -1890,9 +1890,6 @@ fn (mut g Gen) get_const_int(val_id int) i64 {
 
 fn (mut g Gen) load_val_to_reg(reg int, val_id int) {
 	if val_id <= 0 || val_id >= g.mod.values.len {
-		if g.cur_func_name == 'repro_int51__main' || g.cur_func_name == 'main' {
-			unsafe { C.printf(c'DBG load_val_to_reg: OOB val_id=%d values.len=%d\n', val_id, g.mod.values.len) }
-		}
 		g.emit_mov_imm64(reg, 0)
 		return
 	}
@@ -1905,9 +1902,6 @@ fn (mut g Gen) load_val_to_reg(reg int, val_id int) {
 	if val_typ.kind == .void_t {
 		g.emit_mov_imm64(reg, 0)
 		return
-	}
-	if val.name == '51' && val.kind == .constant {
-		unsafe { C.printf(c'DBG load_const51: val_id=%d kind=%d func=%s\n', val_id, int(val.kind), g.cur_func_name.str) }
 	}
 	if val.kind == .constant {
 		// Quick check: if first char is '"' it's a string
