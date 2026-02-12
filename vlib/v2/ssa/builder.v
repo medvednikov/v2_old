@@ -39,6 +39,15 @@ mut:
 	// Current match expression type for enum shorthand
 	cur_match_type string
 
+	// Return type enum name for current function (for resolving enum shorthands in return stmts)
+	cur_func_ret_enum_name string
+
+	// Struct field enum types: "StructName.fieldName" -> enum type name
+	struct_field_enum_types map[string]string
+
+	// Enum types accessible in current function (from params, receiver fields, return type)
+	cur_func_enum_context map[string]bool
+
 	// Deferred statements for current function (executed in reverse order at return)
 	defer_stmts [][]ast.Stmt
 
@@ -5200,6 +5209,55 @@ fn (mut b Builder) generate_array_eq_stub() {
 fn (mut b Builder) build_fn(decl ast.FnDecl, fn_id int) {
 	b.cur_func = fn_id
 	b.cur_func_name = decl.name
+	// Track return type enum name for resolving enum shorthands in return stmts
+	b.cur_func_ret_enum_name = ''
+	if decl.typ.return_type is ast.Ident {
+		ret_name := decl.typ.return_type.name
+		if map_has_key_bool(b.enum_names, ret_name) {
+			b.cur_func_ret_enum_name = ret_name
+		}
+	} else if decl.typ.return_type is ast.SelectorExpr {
+		ret_name := decl.typ.return_type.rhs.name
+		if map_has_key_bool(b.enum_names, ret_name) {
+			b.cur_func_ret_enum_name = ret_name
+		}
+	}
+	// Build enum context for current function: collect all enum types from return type,
+	// receiver struct fields, and parameters. Used for disambiguating enum shorthands.
+	b.cur_func_enum_context = map[string]bool{}
+	if b.cur_func_ret_enum_name != '' {
+		b.cur_func_enum_context[b.cur_func_ret_enum_name] = true
+	}
+	// Add enum types from receiver's struct fields
+	if decl.is_method && !decl.is_static {
+		mut recv_type_name := ''
+		if decl.receiver.typ is ast.Ident {
+			recv_type_name = decl.receiver.typ.name
+		} else if decl.receiver.typ is ast.PrefixExpr {
+			if decl.receiver.typ.expr is ast.Ident {
+				recv_type_name = decl.receiver.typ.expr.name
+			}
+		}
+		if recv_type_name != '' {
+			for key, enum_name in b.struct_field_enum_types {
+				if key.starts_with('${recv_type_name}.') {
+					b.cur_func_enum_context[enum_name] = true
+				}
+			}
+		}
+	}
+	// Add enum types from parameter types
+	for param in decl.typ.params {
+		mut param_type_name := ''
+		if param.typ is ast.Ident {
+			param_type_name = param.typ.name
+		} else if param.typ is ast.SelectorExpr {
+			param_type_name = param.typ.rhs.name
+		}
+		if param_type_name != '' && map_has_key_bool(b.enum_names, param_type_name) {
+			b.cur_func_enum_context[param_type_name] = true
+		}
+	}
 	b.vars.clear()
 	b.var_struct_types.clear()
 	b.var_array_sizes.clear()
@@ -5731,7 +5789,16 @@ fn (mut b Builder) stmt(node ast.Stmt) {
 				return
 			}
 
+			// Set cur_match_type for enum shorthand resolution in assignments
+			assign_old_match := b.cur_match_type
+			if node.lhs.len == 1 {
+				inferred := b.infer_enum_type_from_expr(node.lhs[0])
+				if inferred != '' {
+					b.cur_match_type = inferred
+				}
+			}
 			mut rhs_val := b.expr(node.rhs[0])
+			b.cur_match_type = assign_old_match
 
 			// 2. Get LHS Address
 			// If declaration, allocate new stack slot
@@ -6022,7 +6089,13 @@ fn (mut b Builder) stmt(node ast.Stmt) {
 			mut has_ret_expr := false
 			if node.exprs.len == 1 {
 				has_ret_expr = true
+				// Set cur_match_type for enum shorthand resolution in return expressions
+				old_match_type := b.cur_match_type
+				if b.cur_func_ret_enum_name != '' {
+					b.cur_match_type = b.cur_func_ret_enum_name
+				}
 				ret_val = b.expr(node.exprs[0])
+				b.cur_match_type = old_match_type
 			} else if node.exprs.len > 1 {
 				has_ret_expr = true
 				// Multi-return: build a tuple from the expressions
@@ -6306,11 +6379,19 @@ fn (mut b Builder) stmt(node ast.Stmt) {
 				field_types << field_type
 				field_names << field.name
 
-				// Check if field type is a function pointer type alias or FnType
+				// Check if field type is a function pointer type alias, FnType, or enum
 				if field.typ is ast.Ident {
 					if map_has_key_bool(b.fn_type_aliases, field.typ.name) {
 						b.fn_ptr_fields['${node.name}.${field.name}'] = true
-						// eprintln('DEBUG: Registered fn_ptr_field: ${node.name}.${field.name} (type: ${field.typ.name})')
+					}
+					if map_has_key_bool(b.enum_names, field.typ.name) {
+						b.struct_field_enum_types['${node.name}.${field.name}'] = field.typ.name
+					}
+				} else if field.typ is ast.SelectorExpr {
+					// Module-qualified type like token.Token
+					type_name := field.typ.rhs.name
+					if map_has_key_bool(b.enum_names, type_name) {
+						b.struct_field_enum_types['${node.name}.${field.name}'] = type_name
 					}
 				} else if field.typ is ast.Type {
 					// Check if it's a direct function type
@@ -6673,19 +6754,31 @@ fn (mut b Builder) expr(node ast.Expr) ValueID {
 				// Fallback: resolve `.field` by unique enum member name across known enums.
 				mut matched_value := 0
 				mut match_count := 0
+				mut context_value := 0
+				mut has_context_match := false
 				suffix := '__${node.rhs.name}'
 				for key, value in b.enum_values {
 					if key.ends_with(suffix) {
 						matched_value = value
 						match_count++
-						if match_count > 1 {
-							break
+						// Check if this enum is in the function's context (return type, params, receiver fields)
+						if !has_context_match {
+							enum_type_name := key[..key.len - suffix.len]
+							if map_has_key_bool(b.cur_func_enum_context, enum_type_name) {
+								context_value = value
+								has_context_match = true
+							}
 						}
 					}
 				}
 				if match_count == 1 {
 					i64_t := b.mod.type_store.get_int(64)
 					return b.mod.add_value_node(.constant, i64_t, '${matched_value}', 0)
+				}
+				// When ambiguous, prefer the enum type from the function's context
+				if match_count > 1 && has_context_match {
+					i64_t := b.mod.type_store.get_int(64)
+					return b.mod.add_value_node(.constant, i64_t, '${context_value}', 0)
 				}
 			}
 			return b.expr_selector(node)
@@ -7477,6 +7570,37 @@ fn (mut b Builder) expr_slice(base ast.Expr, range_expr ast.RangeExpr) ValueID {
 	return slice_ptr
 }
 
+// Try to determine the enum type name for an AST expression from context.
+// Returns the enum type name if known, empty string otherwise.
+fn (mut b Builder) infer_enum_type_from_expr(expr ast.Expr) string {
+	if expr is ast.SelectorExpr {
+		// Field access like p.tok: look up struct field enum type
+		if expr.lhs is ast.Ident {
+			struct_name := if expr.lhs.name in b.var_struct_types {
+				b.var_struct_types[expr.lhs.name]
+			} else {
+				''
+			}
+			if struct_name != '' {
+				key := '${struct_name}.${expr.rhs.name}'
+				if enum_name := map_get_string(b.struct_field_enum_types, key) {
+					return enum_name
+				}
+			}
+		}
+	}
+	return ''
+}
+
+
+// Check if an AST expression is an enum shorthand (.value pattern)
+fn is_enum_shorthand(expr ast.Expr) bool {
+	if expr is ast.SelectorExpr {
+		return expr.lhs is ast.EmptyExpr
+	}
+	return false
+}
+
 fn (mut b Builder) expr_infix(node ast.InfixExpr) ValueID {
 	bool_t := b.mod.type_store.get_int(8) // Boolean results use i8
 
@@ -7493,6 +7617,12 @@ fn (mut b Builder) expr_infix(node ast.InfixExpr) ValueID {
 				val := if node.op == .not_in { '1' } else { '0' }
 				return b.mod.add_value_node(.constant, bool_t, val, 0)
 			}
+			// Set cur_match_type for enum shorthand resolution in `x in [.a, .b]`
+			in_old_match := b.cur_match_type
+			inferred := b.infer_enum_type_from_expr(node.lhs)
+			if inferred != '' {
+				b.cur_match_type = inferred
+			}
 			left_val := b.expr(node.lhs)
 			mut result := b.mod.add_instr(.eq, b.cur_block, bool_t, [left_val,
 				b.expr(arr.exprs[0])])
@@ -7501,6 +7631,7 @@ fn (mut b Builder) expr_infix(node ast.InfixExpr) ValueID {
 					b.expr(arr.exprs[i])])
 				result = b.mod.add_instr(.or_, b.cur_block, bool_t, [result, eq_check])
 			}
+			b.cur_match_type = in_old_match
 			if node.op == .not_in {
 				one := b.mod.add_value_node(.constant, bool_t, '1', 0)
 				return b.mod.add_instr(.xor, b.cur_block, bool_t, [result, one])
@@ -7569,8 +7700,23 @@ fn (mut b Builder) expr_infix(node ast.InfixExpr) ValueID {
 	// Note: String concatenation (str1 + str2 -> string_plus, s1 + s2 + s3 -> string_plus_two)
 	// is fully desugared by the transformer
 
+	// Set cur_match_type for enum shorthand resolution in comparisons (e.g. p.tok == .number)
+	old_match_type := b.cur_match_type
+	if is_enum_shorthand(node.rhs) {
+		inferred := b.infer_enum_type_from_expr(node.lhs)
+		if inferred != '' {
+			b.cur_match_type = inferred
+		}
+	} else if is_enum_shorthand(node.lhs) {
+		inferred := b.infer_enum_type_from_expr(node.rhs)
+		if inferred != '' {
+			b.cur_match_type = inferred
+		}
+	}
+
 	mut left := b.expr(node.lhs)
 	mut right := b.expr(node.rhs)
+	b.cur_match_type = old_match_type
 
 	// Get operand types for type propagation
 	left_typ := b.mod.values[left].typ
@@ -8539,7 +8685,10 @@ fn (mut b Builder) expr_match(node ast.MatchExpr) ValueID {
 
 	// Try to infer the match expression type for enum shorthand
 	old_match_type := b.cur_match_type
-	if node.expr is ast.Ident {
+	inferred_match := b.infer_enum_type_from_expr(node.expr)
+	if inferred_match != '' {
+		b.cur_match_type = inferred_match
+	} else if node.expr is ast.Ident {
 		// Check if this variable has an enum type
 		if var_type := b.get_var_struct_type(node.expr.name) {
 			// If it's an enum type, set the context
@@ -8547,7 +8696,7 @@ fn (mut b Builder) expr_match(node ast.MatchExpr) ValueID {
 		}
 	} else if node.expr is ast.SelectorExpr {
 		if node.expr.lhs is ast.Ident {
-			// Check if LHS is an enum name
+			// Fallback: check if LHS is an enum name (e.g. match Token.field)
 			enum_keys := b.enum_values.keys()
 			for key in enum_keys {
 				if key.starts_with('${node.expr.lhs.name}__') {

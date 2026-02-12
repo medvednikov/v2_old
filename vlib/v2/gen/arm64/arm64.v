@@ -1550,7 +1550,36 @@ fn (mut g Gen) gen_instr(val_id int) {
 				if tuple_is_large_agg && idx >= 0
 					&& g.large_aggregate_stack_value_is_pointer(tuple_id) {
 					g.emit_ldr_reg_offset(9, 29, tuple_offset)
-					g.emit_ldr_reg_offset(8, 9, field_byte_off)
+					if field_elem_size > 8 {
+						// Multi-word struct field: copy all words from pointer
+						if dst_offset := g.stack_map[val_id] {
+							num_words := (field_elem_size + 7) / 8
+							for w in 0 .. num_words {
+								g.emit_ldr_reg_offset(8, 9, field_byte_off + w * 8)
+								g.emit_str_reg_offset(8, 29, dst_offset + w * 8)
+							}
+						} else {
+							g.emit_ldr_reg_offset(8, 9, field_byte_off)
+							g.store_reg_to_val(8, val_id)
+						}
+					} else {
+						g.emit_ldr_reg_offset(8, 9, field_byte_off)
+						g.store_reg_to_val(8, val_id)
+					}
+				} else if field_elem_size > 8 {
+					// Multi-word struct field stored inline: copy all words
+					if dst_offset := g.stack_map[val_id] {
+						src_offset := tuple_offset + field_byte_off
+						num_words := (field_elem_size + 7) / 8
+						for w in 0 .. num_words {
+							g.emit_ldr_reg_offset(8, 29, src_offset + w * 8)
+							g.emit_str_reg_offset(8, 29, dst_offset + w * 8)
+						}
+					} else {
+						field_offset := tuple_offset + field_byte_off
+						g.emit_ldr_reg_offset(8, 29, field_offset)
+						g.store_reg_to_val(8, val_id)
+					}
 				} else if field_elem_size in [1, 2, 4] {
 					// Use sized load to avoid reading adjacent packed fields
 					// (e.g., extracting u32 from a (u32, u32) tuple).
@@ -1562,16 +1591,31 @@ fn (mut g Gen) gen_instr(val_id int) {
 						4 { g.emit(asm_ldr_w(Reg(8), Reg(9))) }
 						else {}
 					}
+					g.store_reg_to_val(8, val_id)
 				} else {
 					field_offset := tuple_offset + field_byte_off
 					g.emit_ldr_reg_offset(8, 29, field_offset)
+					g.store_reg_to_val(8, val_id)
 				}
-				g.store_reg_to_val(8, val_id)
 			} else if reg := g.reg_map[tuple_id] {
 				// Large aggregates in registers are represented by their address.
 				if tuple_is_large_agg && idx >= 0 {
-					g.emit_ldr_reg_offset(8, reg, field_byte_off)
-					g.store_reg_to_val(8, val_id)
+					if field_elem_size > 8 {
+						// Multi-word struct field: copy all words from address
+						if dst_offset := g.stack_map[val_id] {
+							num_words := (field_elem_size + 7) / 8
+							for w in 0 .. num_words {
+								g.emit_ldr_reg_offset(8, reg, field_byte_off + w * 8)
+								g.emit_str_reg_offset(8, 29, dst_offset + w * 8)
+							}
+						} else {
+							g.emit_ldr_reg_offset(8, reg, field_byte_off)
+							g.store_reg_to_val(8, val_id)
+						}
+					} else {
+						g.emit_ldr_reg_offset(8, reg, field_byte_off)
+						g.store_reg_to_val(8, val_id)
+					}
 				} else if idx == 0 {
 					// Tuple is in a register (e.g., scalarized first field).
 					if reg != 8 {
@@ -1801,16 +1845,14 @@ fn (mut g Gen) load_call_arg_to_reg(reg int, val_id int, arg_idx int, instr mir.
 				arg_val := g.mod.values[val_id]
 				if arg_val.typ > 0 && arg_val.typ < g.mod.type_store.types.len {
 					arg_typ := g.mod.type_store.types[arg_val.typ]
-					// If call lowering asks for a pointer parameter but the argument was
-					// scalarized by a load, pass the load source address instead.
-					arg_size := g.type_size(arg_val.typ)
-					if param_typ.kind == .ptr_t && arg_typ.kind == .struct_t && arg_size <= 16
-						&& arg_val.kind == .instruction {
-						arg_instr := g.mod.instrs[arg_val.index]
-						if arg_instr.op == .load && arg_instr.operands.len > 0 {
-							g.load_val_to_reg(reg, arg_instr.operands[0])
-							return
-						}
+					// If call lowering asks for a pointer parameter but the argument is
+					// a struct value, pass the address of the struct instead of
+					// loading its first field. This handles call results, load results,
+					// and other struct-producing instructions.
+					// Applies to ALL struct sizes (e.g., sumtype=16 bytes, string=24 bytes).
+					if param_typ.kind == .ptr_t && arg_typ.kind == .struct_t {
+						g.load_address_of_val_to_reg(reg, val_id)
+						return
 					}
 				}
 			}
@@ -2467,8 +2509,8 @@ fn (g &Gen) large_struct_stack_value_is_pointer(val_id int) bool {
 	if val.kind == .instruction {
 		instr := g.mod.instrs[val.index]
 		op := g.selected_opcode(instr)
-		return op !in [.call, .call_sret, .inline_string_init, .insertvalue, .assign, .phi, .bitcast,
-			.load]
+		return op !in [.call, .call_sret, .inline_string_init, .insertvalue, .extractvalue, .assign,
+			.phi, .bitcast, .load]
 	}
 	// Arguments and globals are treated as by-value stack storage.
 	return false
@@ -2493,8 +2535,9 @@ fn (g &Gen) large_aggregate_stack_value_is_pointer(val_id int) bool {
 		if val.kind == .instruction {
 			instr := g.mod.instrs[val.index]
 			op := g.selected_opcode(instr)
-			// Array aggregates materialized by calls/insertvalue are by-value.
-			return op !in [.call, .call_sret, .insertvalue, .assign, .phi, .bitcast, .load]
+			// Array aggregates materialized by calls/insertvalue/extractvalue are by-value.
+			return op !in [.call, .call_sret, .insertvalue, .extractvalue, .assign, .phi, .bitcast,
+				.load]
 		}
 	}
 	return false

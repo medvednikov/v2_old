@@ -1023,17 +1023,17 @@ fn (mut p Parser) expr(min_bp token.BindingPower) ast.Expr {
 					expr: p.expr(.highest)
 				})
 			} else {
-				// DEBUG: print scanner state before error
-				println('DEBUG expr error: tok=${int(p.tok)} lit=${p.lit} pos=${p.pos}')
-				println('DEBUG file=${p.file.name} line=${p.line}')
-				println('DEBUG scanner offset=${p.scanner.offset} src_len=${p.scanner.src.len}')
-				if p.scanner.offset > 5 && p.scanner.offset < p.scanner.src.len {
-					println('DEBUG src around offset:')
-					start := if p.scanner.offset > 40 { p.scanner.offset - 40 } else { 0 }
-					end := if p.scanner.offset + 40 < p.scanner.src.len { p.scanner.offset + 40 } else { p.scanner.src.len }
-					println(p.scanner.src[start..end])
-				}
-				p.error('expr: unexpected token `${p.tok}`')
+				// Debug: print scanner position and surrounding characters
+			soff := p.scanner.offset
+			slen := p.scanner.src.len
+			ctx_start := if soff > 20 { soff - 20 } else { 0 }
+			ctx_end := if soff + 20 < slen { soff + 20 } else { slen }
+			ctx := p.scanner.src[ctx_start..ctx_end]
+			eprintln('DEBUG: scanner offset=${soff} src.len=${slen} insert_semi=${p.scanner.insert_semi}')
+			eprintln('DEBUG: context around error: [${ctx}]')
+			eprintln('DEBUG: p.line=${p.line} p.pos=${p.pos} p.lit=[${p.lit}]')
+			eprintln('DEBUG: file=${p.file.name}')
+			p.error('expr: unexpected token `${p.tok}`')
 			}
 		}
 	}
