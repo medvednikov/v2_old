@@ -972,8 +972,13 @@ fn (b &Builder) get_struct_type_id(name string) ?TypeID {
 			return id
 		}
 	}
-	if !normalized.contains('__') {
-		suffix := '__${normalized}'
+	// Suffix search: if the original name doesn't contain '__', search for any
+	// registered struct type ending with '__<name>'. This handles cases where
+	// cur_module is wrong (e.g., during global init) but the type exists
+	// under a different module prefix.
+	search_name := if !name.contains('__') { name } else { '' }
+	if search_name.len > 0 {
+		suffix := '__${search_name}'
 		mut match_found := false
 		mut matched := TypeID(0)
 		for key, id in b.struct_types {
@@ -1692,7 +1697,25 @@ fn (mut b Builder) wrap_option_like_value(wrapper_type TypeID, state int, data_v
 }
 
 fn (b &Builder) sumtype_tag_for_value(sum_name string, value_type TypeID) int {
-	variants := b.sumtype_variants[sum_name] or { []TypeID{} }
+	mut variants := b.sumtype_variants[sum_name] or { []TypeID{} }
+	// Try canonical name if direct lookup fails (e.g., "Expr" -> "ast__Expr")
+	if variants.len == 0 {
+		canonical := b.canonical_struct_type_name(sum_name)
+		if canonical != sum_name {
+			variants = b.sumtype_variants[canonical] or { []TypeID{} }
+		}
+	}
+	// Fallback: search all sumtype_variants for matching suffix (needed during global init
+	// when cur_module may not match the module that defined the sum type)
+	if variants.len == 0 && !sum_name.contains('__') {
+		suffix := '__${sum_name}'
+		for key, v in b.sumtype_variants {
+			if key.ends_with(suffix) {
+				variants = v.clone()
+				break
+			}
+		}
+	}
 	if variants.len == 0 {
 		return 0
 	}
@@ -1714,6 +1737,99 @@ fn (b &Builder) sumtype_tag_for_value(sum_name string, value_type TypeID) int {
 		}
 	}
 	return 0
+}
+
+fn (b &Builder) sumtype_tag_for_variant_name(sum_name string, variant_name string) int {
+	// Try to find the variant by name in the sum type's variant list
+	// We need to look up the variant's registered type and find its index
+	mut variants := b.sumtype_variants[sum_name] or { []TypeID{} }
+	if variants.len == 0 {
+		canonical := b.canonical_struct_type_name(sum_name)
+		if canonical != sum_name {
+			variants = b.sumtype_variants[canonical] or { []TypeID{} }
+		}
+	}
+	if variants.len == 0 && !sum_name.contains('__') {
+		suffix := '__${sum_name}'
+		for key, v in b.sumtype_variants {
+			if key.ends_with(suffix) {
+				variants = v.clone()
+				break
+			}
+		}
+	}
+	if variants.len == 0 {
+		return -1
+	}
+	// Find which variant type corresponds to the variant_name
+	variant_type := b.get_struct_type_id(variant_name) or { TypeID(0) }
+	if variant_type > 0 {
+		for i, vt in variants {
+			if vt == variant_type {
+				return i
+			}
+		}
+	}
+	// Also try matching by struct name lookup on each variant
+	for i, vt in variants {
+		if vt <= 0 || vt >= b.mod.type_store.types.len {
+			continue
+		}
+		vt_name := b.struct_name_from_type_id(vt) or { '' }
+		short_name := if vt_name.contains('__') { vt_name.all_after_last('__') } else { vt_name }
+		short_variant := if variant_name.contains('__') {
+			variant_name.all_after_last('__')
+		} else {
+			variant_name
+		}
+		if short_name == short_variant {
+			return i
+		}
+	}
+	return -1
+}
+
+fn (mut b Builder) wrap_sumtype_value_with_tag(sum_name string, sum_type TypeID, value_val ValueID, tag int) ValueID {
+	i64_t := b.mod.type_store.get_int(64)
+	i8_t := b.mod.type_store.get_int(8)
+	voidptr_t := b.mod.type_store.get_ptr(i8_t)
+	mut wrapped := b.mod.add_value_node(.constant, sum_type, 'undef', 0)
+	tag_idx := b.field_index_by_name(sum_type, '_tag')
+	if tag_idx >= 0 {
+		tag_val := b.mod.add_value_node(.constant, i64_t, tag.str(), 0)
+		tag_idx_val := b.mod.add_value_node(.constant, b.mod.type_store.get_int(32), tag_idx.str(),
+			0)
+		wrapped = b.mod.add_instr(.insertvalue, b.cur_block, sum_type, [wrapped, tag_val, tag_idx_val])
+	}
+	data_idx := b.field_index_by_name(sum_type, '_data')
+	if data_idx >= 0 {
+		mut data_ptr := value_val
+		if value_val > 0 && value_val < b.mod.values.len {
+			value_type := b.mod.values[value_val].typ
+			if value_type > 0 && value_type < b.mod.type_store.types.len {
+				value_info := b.mod.type_store.types[value_type]
+				if value_info.kind !in [.ptr_t, .int_t, .float_t] {
+					mut size_bytes := b.type_size_from_ssa_type(value_type)
+					if size_bytes <= 0 {
+						size_bytes = 8
+					}
+					size_val := b.mod.add_value_node(.constant, i64_t, size_bytes.str(), 0)
+					malloc_sym := b.mod.add_value_node(.unknown, 0, 'malloc', 0)
+					raw_mem := b.mod.add_instr(.call, b.cur_block, voidptr_t, [malloc_sym, size_val])
+					typed_ptr := b.mod.add_instr(.bitcast, b.cur_block, b.mod.type_store.get_ptr(value_type),
+						[raw_mem])
+					b.mod.add_instr(.store, b.cur_block, 0, [value_val, typed_ptr])
+					data_ptr = typed_ptr
+				}
+			}
+		}
+		data_i64 := b.coerce_value_to_type(data_ptr, i64_t)
+		data_idx_val := b.mod.add_value_node(.constant, b.mod.type_store.get_int(32),
+			data_idx.str(), 0)
+		wrapped = b.mod.add_instr(.insertvalue, b.cur_block, sum_type, [wrapped, data_i64,
+			data_idx_val])
+	}
+	return wrapped
 }
 
 fn (mut b Builder) wrap_sumtype_value(sum_name string, sum_type TypeID, value_val ValueID) ValueID {
@@ -2253,13 +2369,33 @@ fn (mut b Builder) adjust_call_args_for_fn(name string, mut args []ValueID) {
 	if params.len == 0 || args.len == 0 {
 		return
 	}
-	limit := if params.len < args.len { params.len } else { args.len }
+	// Detect phantom first parameter: when the function has one more param than
+	// the call provides and the first param is int_t (transformer-added phantom
+	// arg for static type methods like Token.from_string_tinyv), skip param[0]
+	// so args align with params[1..].
+	mut param_offset := 0
+	if params.len == args.len + 1 && name.contains('__') {
+		first_param := params[0]
+		if first_param > 0 && first_param < b.mod.values.len {
+			first_param_typ := b.mod.values[first_param].typ
+			if first_param_typ > 0 && first_param_typ < b.mod.type_store.types.len {
+				if b.mod.type_store.types[first_param_typ].kind == .int_t {
+					param_offset = 1
+				}
+			}
+		}
+	}
+	limit := if params.len - param_offset < args.len {
+		params.len - param_offset
+	} else {
+		args.len
+	}
 	for i := 0; i < limit; i++ {
 		arg_val := args[i]
 		if arg_val <= 0 || arg_val >= b.mod.values.len {
 			continue
 		}
-		param_val := params[i]
+		param_val := params[i + param_offset]
 		if param_val <= 0 || param_val >= b.mod.values.len {
 			continue
 		}
@@ -2604,13 +2740,14 @@ fn (mut b Builder) infer_expr_raw_type(expr ast.Expr) ?types.Type {
 			}
 		}
 		ast.SelectorExpr {
-			if base.lhs is ast.SelectorExpr {
-				if owner_typ := b.infer_expr_raw_type(base.lhs) {
-					if field_typ := b.struct_field_type_from_types_type(owner_typ, base.rhs.name) {
-						return field_typ
-					}
+			// General recursive inference: works for any lhs type
+			// (SelectorExpr, CastExpr, PrefixExpr, etc.)
+			if owner_typ := b.infer_expr_raw_type(base.lhs) {
+				if field_typ := b.struct_field_type_from_types_type(owner_typ, base.rhs.name) {
+					return field_typ
 				}
 			}
+			// Ident-specific fallbacks: env lookup, struct types, scope lookup
 			if base.lhs is ast.Ident {
 				lhs_ident := base.lhs as ast.Ident
 				if owner_typ := b.lookup_var_type_from_env(lhs_ident.name) {
@@ -2634,6 +2771,28 @@ fn (mut b Builder) infer_expr_raw_type(expr ast.Expr) ?types.Type {
 							return obj.typ()
 						}
 					}
+				}
+			}
+		}
+		ast.CastExpr {
+			// Cast expression: the result type is the cast target type
+			if base.typ is ast.Ident {
+				if raw_typ := b.lookup_named_raw_type(base.typ.name) {
+					return raw_typ
+				}
+			} else if base.typ is ast.SelectorExpr {
+				if base.typ.lhs is ast.Ident {
+					type_name := '${base.typ.lhs.name}__${base.typ.rhs.name}'
+					if raw_typ := b.lookup_named_raw_type(type_name) {
+						return raw_typ
+					}
+				}
+			} else if base.typ is ast.PrefixExpr {
+				// Pointer cast like &Type
+				if raw_typ := b.infer_expr_raw_type(base.typ) {
+					return types.Type(types.Pointer{
+						base_type: raw_typ
+					})
 				}
 			}
 		}
@@ -3844,6 +4003,14 @@ fn (mut b Builder) try_eval_const_expr_i64(expr ast.Expr) ?i64 {
 			}
 		}
 		ast.CallOrCastExpr {
+			// Don't evaluate through sum type casts - a plain i64 can't represent {tag, data}
+			if expr.lhs is ast.Ident {
+				if sum_t := b.get_struct_type_id(expr.lhs.name) {
+					if b.is_sum_type_id(sum_t) {
+						return none
+					}
+				}
+			}
 			return b.try_eval_const_expr_i64(expr.expr)
 		}
 		ast.UnsafeExpr {
@@ -3861,6 +4028,14 @@ fn (mut b Builder) try_eval_const_expr_i64(expr ast.Expr) ?i64 {
 			return 0
 		}
 		ast.CastExpr {
+			// Don't evaluate through sum type casts - a plain i64 can't represent {tag, data}
+			if expr.typ is ast.Ident {
+				if sum_t := b.get_struct_type_id(expr.typ.name) {
+					if b.is_sum_type_id(sum_t) {
+						return none
+					}
+				}
+			}
 			return b.try_eval_const_expr_i64(expr.expr)
 		}
 		ast.ParenExpr {
@@ -4090,6 +4265,22 @@ fn (mut b Builder) infer_array_elem_type_from_base_expr(expr ast.Expr) ?TypeID {
 			}
 		}
 		else {}
+	}
+	// Fallback: use infer_expr_raw_type to determine the array type,
+	// then extract the element type. Handles complex expressions like
+	// CastExpr.field, nested SelectorExpr chains, etc.
+	if raw_typ := b.infer_expr_raw_type(expr) {
+		if elem_t := b.array_elem_type_from_types_type(raw_typ) {
+			return elem_t
+		}
+		eprintln('DEBUG infer_fallback: raw_typ found but no elem type, expr=${expr.type_name()}')
+	} else {
+		eprintln('DEBUG infer_fallback: infer_expr_raw_type returned none, expr=${expr.type_name()}')
+		if expr is ast.Ident {
+			eprintln('  Ident name=${expr.name}')
+		} else if expr is ast.SelectorExpr {
+			eprintln('  Sel lhs_type=${expr.lhs.type_name()} rhs=${expr.rhs.name}')
+		}
 	}
 	return none
 }
@@ -5032,17 +5223,22 @@ fn (mut b Builder) stmt_for_in_range(node ast.ForStmt, for_in ast.ForInStmt, var
 fn (mut b Builder) stmt_for_in_array(node ast.ForStmt, for_in ast.ForInStmt, key_name string, value_name string) {
 	i64_t := b.mod.type_store.get_int(64)
 	ptr_t := b.mod.type_store.get_ptr(i64_t)
-	elem_ptr_t := b.mod.type_store.get_ptr(i64_t)
+
+	// Infer the actual element type for struct arrays
+	mut elem_type := i64_t
+	mut elem_struct_name := ''
+	if inferred := b.infer_array_elem_type_from_base_expr(for_in.expr) {
+		elem_type = inferred
+		if sname := b.struct_name_from_type_id(inferred) {
+			elem_struct_name = sname
+		}
+	}
+	elem_ptr_t := b.mod.type_store.get_ptr(elem_type)
 
 	// Get the array pointer - addr returns pointer to where array ptr is stored
 	array_ptr_ptr := b.addr(for_in.expr)
 	// Load the actual array pointer
 	array_ptr := b.mod.add_instr(.load, b.cur_block, ptr_t, [array_ptr_ptr])
-
-	// For simplicity, we assume arrays have a fixed known length or we get it from context
-	// In V's Array struct, length is typically in a .len field
-	// For now, we'll need the array length - this is a simplified implementation
-	// that assumes arrays are pointers to contiguous memory with a known length
 
 	// Allocate index variable on stack (always need index for array access)
 	idx_ptr := b.mod.add_instr(.alloca, b.cur_block, ptr_t, [])
@@ -5054,9 +5250,12 @@ fn (mut b Builder) stmt_for_in_array(node ast.ForStmt, for_in ast.ForInStmt, key
 		b.vars[key_name] = idx_ptr
 	}
 
-	// Allocate value variable on stack
-	value_ptr := b.mod.add_instr(.alloca, b.cur_block, ptr_t, [])
+	// Allocate value variable on stack with correct element type
+	value_ptr := b.mod.add_instr(.alloca, b.cur_block, elem_ptr_t, [])
 	b.vars[value_name] = value_ptr
+	if elem_struct_name != '' {
+		b.var_struct_types[value_name] = elem_struct_name
+	}
 
 	// Create control flow blocks
 	head_blk := b.mod.add_block(b.cur_func, 'for_in_arr.head')
@@ -5103,7 +5302,7 @@ fn (mut b Builder) stmt_for_in_array(node ast.ForStmt, for_in ast.ForInStmt, key
 		array_ptr,
 		cur_idx2,
 	])
-	elem_val := b.mod.add_instr(.load, b.cur_block, i64_t, [elem_addr])
+	elem_val := b.mod.add_instr(.load, b.cur_block, elem_type, [elem_addr])
 	b.mod.add_instr(.store, b.cur_block, 0, [elem_val, value_ptr])
 
 	b.stmts(node.stmts)
@@ -5192,6 +5391,45 @@ fn (mut b Builder) stmt(node ast.Stmt) {
 						ptr := b.addr(lhs_expr)
 						if ptr != 0 {
 							b.mod.add_instr(.store, b.cur_block, 0, [elem_val, ptr])
+						}
+					}
+				}
+				return
+			}
+
+			// Parallel assignment: a, b, c := x, y, z (lhs.len == rhs.len > 1)
+			if node.lhs.len > 1 && node.rhs.len == node.lhs.len
+				&& node.op in [.decl_assign, .assign] {
+				for i, lhs_expr in node.lhs {
+					rhs_i := b.expr(node.rhs[i])
+
+					mut name := ''
+					if lhs_expr is ast.ModifierExpr {
+						if lhs_expr.expr is ast.Ident {
+							name = lhs_expr.expr.name
+						}
+					} else if lhs_expr is ast.Ident {
+						name = lhs_expr.name
+					}
+
+					if name == '_' {
+						continue
+					}
+
+					if node.op == .decl_assign {
+						rhs_type := b.mod.values[rhs_i].typ
+						mut stored_typ := rhs_type
+						if stored_typ == 0 {
+							stored_typ = b.mod.type_store.get_int(64)
+						}
+						ptr_t := b.mod.type_store.get_ptr(stored_typ)
+						stack_ptr := b.mod.add_instr(.alloca, b.cur_block, ptr_t, [])
+						b.mod.add_instr(.store, b.cur_block, 0, [rhs_i, stack_ptr])
+						b.vars[name] = stack_ptr
+					} else {
+						ptr := b.addr(lhs_expr)
+						if ptr != 0 {
+							b.mod.add_instr(.store, b.cur_block, 0, [rhs_i, ptr])
 						}
 					}
 				}
@@ -6145,6 +6383,13 @@ fn (mut b Builder) expr(node ast.Expr) ValueID {
 						return b.mod.add_value_node(.constant, i64_t, '${enum_val}', 0)
 					}
 				}
+				// Fallback: use the LHS ident name directly as the enum type.
+				// This handles cases where the checker env doesn't have type info
+				// for this position (e.g., inside short-circuit && expressions).
+				if enum_val := b.enum_value_for_type_member(node.lhs.name, node.rhs.name) {
+					i64_t := b.mod.type_store.get_int(64)
+					return b.mod.add_value_node(.constant, i64_t, '${enum_val}', 0)
+				}
 			}
 			// Check for enum shorthand (.value) - LHS is EmptyExpr
 			if node.lhs is ast.EmptyExpr {
@@ -6277,6 +6522,21 @@ fn (mut b Builder) expr(node ast.Expr) ValueID {
 			}
 			if target_info.kind == .struct_t && b.is_sum_type_id(target_typ) {
 				if node.typ is ast.Ident {
+					// Try to detect the variant name from the inner expression
+					// e.g., Expr(EmptyExpr(0)) → node.expr is CallOrCastExpr with lhs=Ident("EmptyExpr")
+					mut variant_name := ''
+					if node.expr is ast.CallOrCastExpr && node.expr.lhs is ast.Ident {
+						variant_name = node.expr.lhs.name
+					} else if node.expr is ast.CastExpr && node.expr.typ is ast.Ident {
+						variant_name = node.expr.typ.name
+					}
+					if variant_name != '' {
+						tag := b.sumtype_tag_for_variant_name(node.typ.name, variant_name)
+						if tag >= 0 {
+							return b.wrap_sumtype_value_with_tag(node.typ.name, target_typ,
+								val, tag)
+						}
+					}
 					return b.wrap_sumtype_value(node.typ.name, target_typ, val)
 				}
 			}
@@ -6492,10 +6752,13 @@ fn (mut b Builder) expr_basic_literal(node ast.BasicLiteral) ValueID {
 		val := b.mod.add_value_node(.constant, typ, node.value, 0)
 		return val
 	} else if node.kind == .char {
-		// Character literal - u8/i8
-		i8_t := b.mod.type_store.get_int(8)
-		// Extract char value (strip quotes if present)
-		char_val := node.value.trim("'`")
+		// Character literal - rune (i32) to match V's type system and
+		// transformer-generated sizeof(rune) for array element sizes.
+		i32_t := b.mod.type_store.get_int(32)
+		// Extract char value - the scanner already strips backtick delimiters,
+		// so node.value contains the raw content between backticks.
+		// For escaped backtick `\``, node.value is "\`" (backslash + backtick).
+		char_val := node.value
 		mut val_int := 0
 		if char_val.len > 0 {
 			// Handle escape sequences
@@ -6508,13 +6771,14 @@ fn (mut b Builder) expr_basic_literal(node ast.BasicLiteral) ValueID {
 					`'` { val_int = 39 } // single quote
 					`"` { val_int = 34 } // double quote
 					`0` { val_int = 0 } // null
+					`\`` { val_int = 96 } // backtick
 					else { val_int = int(char_val[1]) }
 				}
 			} else {
 				val_int = int(char_val[0])
 			}
 		}
-		return b.mod.add_value_node(.constant, i8_t, '${val_int}', 0)
+		return b.mod.add_value_node(.constant, i32_t, '${val_int}', 0)
 	} else if node.kind in [.key_true, .key_false] {
 		// Boolean - use i8 for bool type
 		bool_t := b.mod.type_store.get_int(8)
@@ -8821,11 +9085,12 @@ fn (mut b Builder) expr_string_literal(node ast.StringLiteral) ValueID {
 	}
 
 	// V string: create a string struct literal
-	// The ARM64 backend materializes string_literal as a pointer to a stack-resident struct
-	// So the SSA type should be Ptr -> string_struct to match the actual semantics
+	// Use the string struct type directly so the C backend emits value-type
+	// compound literals `(string){"...", N, 1}` and allocas get the right size.
+	// The ARM64 backend materializes string_literal nodes specially regardless
+	// of the SSA type.
 	string_type_id := b.struct_types['string']
-	string_ptr_type := b.mod.type_store.get_ptr(string_type_id)
-	return b.mod.add_value_node(.string_literal, string_ptr_type, val, val.len)
+	return b.mod.add_value_node(.string_literal, string_type_id, val, val.len)
 }
 
 fn (mut b Builder) expr_string_inter_literal(node ast.StringInterLiteral) ValueID {
@@ -8947,6 +9212,42 @@ fn (mut b Builder) expr_call_or_cast(node ast.CallOrCastExpr) ValueID {
 				return b.coerce_value_to_type(val, target_typ)
 			}
 		}
+		// Module-qualified type cast: ast.Expr(value), token.Pos(value), etc.
+		if node.lhs.lhs is ast.Ident {
+			qualified_name := node.lhs.lhs.name + '__' + node.lhs.rhs.name
+			// Check if this is a sum type cast
+			if sum_t := b.get_struct_type_id(qualified_name) {
+				if b.is_sum_type_id(sum_t) {
+					val := b.expr(node.expr)
+					mut variant_name := ''
+					if node.expr is ast.CallOrCastExpr {
+						inner := node.expr
+						if inner.lhs is ast.Ident {
+							variant_name = inner.lhs.name
+						} else if inner.lhs is ast.SelectorExpr {
+							variant_name = inner.lhs.rhs.name
+						}
+					}
+					if variant_name != '' {
+						tag := b.sumtype_tag_for_variant_name(qualified_name, variant_name)
+						if tag >= 0 {
+							return b.wrap_sumtype_value_with_tag(qualified_name, sum_t,
+								val, tag)
+						}
+					}
+					return b.wrap_sumtype_value(qualified_name, sum_t, val)
+				}
+			}
+			// Check if it's a type alias or struct cast
+			if map_has_key_string(b.type_alias_bases, qualified_name)
+				|| b.get_struct_type_id(qualified_name) != none {
+				return b.expr(node.expr)
+			}
+			// Check if it's an enum cast
+			if map_has_key_bool(b.enum_names, qualified_name) {
+				return b.expr(node.expr)
+			}
+		}
 	}
 
 	// Check if this is a primitive type cast (int, i64, voidptr, etc.)
@@ -8978,6 +9279,19 @@ fn (mut b Builder) expr_call_or_cast(node ast.CallOrCastExpr) ValueID {
 		if sum_t := b.get_struct_type_id(cast_name) {
 			if b.is_sum_type_id(sum_t) {
 				val := b.expr(node.expr)
+				// Try to determine the variant name from the inner expression
+				// e.g., Expr(EmptyExpr(0)) → variant is "EmptyExpr"
+				mut variant_name := ''
+				if node.expr is ast.CallOrCastExpr && node.expr.lhs is ast.Ident {
+					variant_name = node.expr.lhs.name
+				}
+				if variant_name != '' {
+					tag := b.sumtype_tag_for_variant_name(cast_name, variant_name)
+					if tag >= 0 {
+						return b.wrap_sumtype_value_with_tag(cast_name, sum_t, val,
+							tag)
+					}
+				}
 				return b.wrap_sumtype_value(cast_name, sum_t, val)
 			}
 		}
@@ -10366,6 +10680,28 @@ fn (mut b Builder) expr_heap_alloc(node ast.InitExpr) ValueID {
 	if node.typ is ast.Ident {
 		if st := b.get_struct_type_id(node.typ.name) {
 			struct_t = st
+		}
+	} else if node.typ is ast.SelectorExpr {
+		if node.typ.lhs is ast.Ident {
+			qualified_name := '${node.typ.lhs.name}__${node.typ.rhs.name}'
+			if st := b.get_struct_type_id(qualified_name) {
+				struct_t = st
+			}
+		}
+		if struct_t == 0 {
+			if st := b.get_struct_type_id(node.typ.rhs.name) {
+				struct_t = st
+			}
+		}
+	}
+
+	// Fallback: use generic type lowering when available.
+	if struct_t == 0 {
+		inferred_t := b.ast_type_to_ssa(node.typ)
+		if inferred_t > 0 && inferred_t < b.mod.type_store.types.len {
+			if b.mod.type_store.types[inferred_t].kind == .struct_t {
+				struct_t = inferred_t
+			}
 		}
 	}
 
