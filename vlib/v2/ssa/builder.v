@@ -5127,7 +5127,6 @@ fn (mut b Builder) stmt_for_in_array(node ast.ForStmt, for_in ast.ForInStmt, key
 }
 
 fn (mut b Builder) stmt(node ast.Stmt) {
-	// println('stmt ${node}')
 	match node {
 		ast.AssignStmt {
 			// x := 10 or x = 10
@@ -5484,7 +5483,6 @@ fn (mut b Builder) stmt(node ast.Stmt) {
 			}
 		}
 		ast.ReturnStmt {
-			eprintln('DBG ReturnStmt in ${b.cur_fn_name}: exprs.len=${node.exprs.len}')
 			// In V/Go semantics: evaluate return value FIRST, then run defer
 			// 1. Evaluate return expression (if any)
 			mut ret_val := ValueID(0)
@@ -5539,10 +5537,6 @@ fn (mut b Builder) stmt(node ast.Stmt) {
 					&& node.exprs.len == 1 {
 					expr0 := node.exprs[0]
 					if b.is_option_like_type_id(declared_ret_type) {
-						if b.cur_fn_name.contains('stat') {
-							ret_val_t := if ret_val > 0 && ret_val < b.mod.values.len { b.mod.values[ret_val].typ } else { TypeID(0) }
-							eprintln('DBG return: fn=${b.cur_fn_name} declared_ret=${declared_ret_type} ret_val_type=${ret_val_t} matches=${ret_val_t == declared_ret_type}')
-						}
 						mut is_none_ret := false
 						match expr0 {
 							ast.Keyword {
@@ -5555,7 +5549,7 @@ fn (mut b Builder) stmt(node ast.Stmt) {
 						}
 						if ret_val <= 0 || ret_val >= b.mod.values.len
 							|| b.mod.values[ret_val].typ != declared_ret_type {
-							ret_val_type := if ret_val > 0 && ret_val < b.mod.values.len {
+							mut ret_val_type := if ret_val > 0 && ret_val < b.mod.values.len {
 								b.mod.values[ret_val].typ
 							} else {
 								TypeID(0)
@@ -5573,6 +5567,36 @@ fn (mut b Builder) stmt(node ast.Stmt) {
 								b.mod.type_store.types[declared_ret_type].fields[data_idx]
 							} else {
 								TypeID(0)
+							}
+							// If the return value is a pointer to the data field type
+							// (e.g., expr_init returns alloca ptr), load the struct first.
+							if ret_val_type > 0 && data_field_type > 0
+								&& ret_val_type < b.mod.type_store.types.len
+								&& data_field_type < b.mod.type_store.types.len {
+								ret_info_pre := b.mod.type_store.types[ret_val_type]
+								data_info_pre := b.mod.type_store.types[data_field_type]
+								if ret_info_pre.kind == .ptr_t
+									&& data_info_pre.kind == .struct_t {
+									pointee := ret_info_pre.elem_type
+									if pointee == data_field_type {
+										ret_val = b.mod.add_instr(.load, b.cur_block,
+											data_field_type, [ret_val])
+										ret_val_type = data_field_type
+									} else if pointee > 0
+										&& pointee < b.mod.type_store.types.len
+										&& b.mod.type_store.types[pointee].kind == .struct_t {
+										if data_name_pre := b.struct_name_from_type_id(data_field_type) {
+											if ret_name_pre := b.struct_name_from_type_id(pointee) {
+												if data_name_pre == ret_name_pre {
+													ret_val = b.mod.add_instr(.load,
+														b.cur_block, pointee,
+														[ret_val])
+													ret_val_type = pointee
+												}
+											}
+										}
+									}
+								}
 							}
 							mut fits_data_payload := false
 							if ret_val_type > 0 && data_field_type > 0
@@ -5606,11 +5630,6 @@ fn (mut b Builder) stmt(node ast.Stmt) {
 								&& ret_val_type == err_field_type {
 								is_error_ret = true
 							} else if ret_val_type > 0 && data_field_type > 0 && !fits_data_payload {
-								if b.cur_fn_name.contains('stat') {
-									data_name := b.struct_name_from_type_id(data_field_type) or { 'none' }
-									ret_name := b.struct_name_from_type_id(ret_val_type) or { 'none' }
-									eprintln('DBG is_error_ret=true fn=${b.cur_fn_name} ret_val_type=${ret_val_type} data_field_type=${data_field_type} data_name=${data_name} ret_name=${ret_name} fits_data_payload=${fits_data_payload}')
-								}
 								// In `!T` returns, values that do not match payload `T`
 								// are treated as error payloads (e.g. `return Eof{}`).
 								is_error_ret = true
@@ -6162,6 +6181,38 @@ fn (mut b Builder) expr(node ast.Expr) ValueID {
 					i64_t := b.mod.type_store.get_int(64)
 					return b.mod.add_value_node(.constant, i64_t, '${matched_value}',
 						0)
+				}
+			}
+			// Well-known C/POSIX constants - return as immediate values (not pointers)
+			if node.lhs is ast.Ident && node.lhs.name == 'C' {
+				c_name := node.rhs.name
+				c_val := match c_name {
+					'S_IFMT' { '61440' }
+					'S_IFDIR' { '16384' }
+					'S_IFREG' { '32768' }
+					'S_IFCHR' { '8192' }
+					'S_IFBLK' { '24576' }
+					'S_IFIFO' { '4096' }
+					'S_IFLNK' { '40960' }
+					'S_IFSOCK' { '49152' }
+					'S_IRUSR' { '256' }
+					'S_IWUSR' { '128' }
+					'S_IXUSR' { '64' }
+					'S_IRGRP' { '32' }
+					'S_IWGRP' { '16' }
+					'S_IXGRP' { '8' }
+					'S_IROTH' { '4' }
+					'S_IWOTH' { '2' }
+					'S_IXOTH' { '1' }
+					'SEEK_SET' { '0' }
+					'SEEK_CUR' { '1' }
+					'SEEK_END' { '2' }
+					'NULL' { '0' }
+					else { '' }
+				}
+				if c_val != '' {
+					i64_t := b.mod.type_store.get_int(64)
+					return b.mod.add_value_node(.constant, i64_t, c_val, 0)
 				}
 			}
 			return b.expr_selector(node)
@@ -8157,6 +8208,19 @@ fn (mut b Builder) expr_call(node ast.CallExpr) ValueID {
 			}
 		}
 		name = b.remap_missing_runtime_fn(name)
+		// If the function is not found and has a module prefix (e.g., token__Token__from_string_tinyv),
+		// try stripping the module prefix (e.g., Token__from_string_tinyv).
+		if !map_has_key_type_id(b.func_ret_types, name) && b.find_function(name) < 0 {
+			if sep := name.index('__') {
+				if sep > 0 && sep + 2 < name.len {
+					stripped := name[sep + 2..]
+					if map_has_key_type_id(b.func_ret_types, stripped)
+						|| b.find_function(stripped) >= 0 {
+						name = stripped
+					}
+				}
+			}
+		}
 		// Transformer can lower receiver calls as either `receiver_method(args)`
 		// or `receiver__method(args)`. Recover receiver-aware lowering when the
 		// prefix matches a local variable/receiver.
@@ -9009,6 +9073,19 @@ fn (mut b Builder) expr_call_or_cast(node ast.CallOrCastExpr) ValueID {
 			}
 		}
 		name = b.remap_missing_runtime_fn(name)
+		// If the function is not found and has a module prefix (e.g., token__Token__from_string_tinyv),
+		// try stripping the module prefix (e.g., Token__from_string_tinyv).
+		if !map_has_key_type_id(b.func_ret_types, name) && b.find_function(name) < 0 {
+			if sep := name.index('__') {
+				if sep > 0 && sep + 2 < name.len {
+					stripped := name[sep + 2..]
+					if map_has_key_type_id(b.func_ret_types, stripped)
+						|| b.find_function(stripped) >= 0 {
+						name = stripped
+					}
+				}
+			}
+		}
 		// Transformer can lower receiver calls as either `receiver_method(arg)`
 		// or `receiver__method(arg)`. Recover receiver-aware lowering for locals.
 		if !is_method_call && name.contains('_') {
@@ -10496,7 +10573,7 @@ fn (mut b Builder) addr(node ast.Expr) ValueID {
 					}
 				}
 			}
-			// Check for C module globals (C.stdout, C.stderr)
+			// Check for C module globals and constants
 			if node.lhs is ast.Ident && node.lhs.name == 'C' {
 				// Map C.stdout -> __stdoutp, C.stderr -> __stderrp
 				c_global_name := match node.rhs.name {
@@ -10505,11 +10582,10 @@ fn (mut b Builder) addr(node ast.Expr) ValueID {
 					else { '' }
 				}
 				if c_global_name != '' {
-					// Create external global for C stdio
 					voidptr_t := b.mod.type_store.get_ptr(b.mod.type_store.get_int(8))
 					return b.mod.add_external_global(c_global_name, voidptr_t)
 				}
-			}
+				}
 			// Transformed sum-type payload access often appears as nested selectors:
 			// `sum._data._Variant`. `_Variant` does not exist as a real field;
 			// it aliases the raw `_data` storage slot.

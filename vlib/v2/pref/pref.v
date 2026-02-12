@@ -75,9 +75,7 @@ fn detect_vroot() string {
 	// V source tree. This keeps self-host binaries stable during bootstrapping.
 	compile_time_root := @VMODROOT
 	joined := os.join_path(compile_time_root, 'vlib', 'builtin')
-	is_d := os.is_dir(joined)
-	eprintln('DBG detect_vroot: compile_time_root=${compile_time_root} joined=${joined} is_dir=${is_d}')
-	if is_d {
+	if os.is_dir(joined) {
 		return compile_time_root
 	}
 	// Prefer deriving from executable path: <vroot>/cmd/v2/v3.

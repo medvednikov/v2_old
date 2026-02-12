@@ -1846,7 +1846,28 @@ fn (g Gen) has_constructor_receiver_shape(func ssa.Function) bool {
 
 fn (g Gen) uses_implicit_constructor_receiver_arg(func ssa.Function, arg_count int) bool {
 	params := g.signature_params(func)
-	return params.len == arg_count + 1 && g.has_constructor_receiver_shape(func)
+	if params.len != arg_count + 1 {
+		return false
+	}
+	if g.has_constructor_receiver_shape(func) {
+		return true
+	}
+	// Also handle static type methods like Token.from_string_tinyv where the
+	// transformer adds a phantom first argument for the type. These have the
+	// pattern Type__method with an int first parameter.
+	if func.name.contains('__') && params.len > 0 {
+		first_param := params[0]
+		if first_param > 0 && first_param < g.mod.values.len {
+			first_typ_id := g.mod.values[first_param].typ
+			if first_typ_id > 0 && first_typ_id < g.mod.type_store.types.len {
+				first_typ := g.mod.type_store.types[first_typ_id]
+				if first_typ.kind == .int_t {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 fn (g Gen) has_matching_call_arity(func_idx int, arg_count int) bool {

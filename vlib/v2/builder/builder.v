@@ -49,7 +49,6 @@ pub fn new_builder(prefs &pref.Preferences) &Builder {
 
 pub fn (mut b Builder) build(files []string) {
 	b.user_files = files
-	eprintln('DBG build vroot=${b.pref.vroot} skip_builtin=${b.pref.skip_builtin} skip_imports=${b.pref.skip_imports} backend=${b.pref.backend} files=${files}')
 	mut sw := time.new_stopwatch()
 	$if parallel ? {
 		b.files = if b.pref.no_parallel {
