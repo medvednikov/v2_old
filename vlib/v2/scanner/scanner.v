@@ -19,9 +19,9 @@ pub struct Scanner {
 	skip_interpolation bool
 mut:
 	file        &token.File = &token.File{}
-	src         string
 	insert_semi bool
 pub mut:
+	src         string
 	offset int // current char offset
 	pos    int // token offset (start of current token)
 	lit    string
