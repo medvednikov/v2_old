@@ -635,9 +635,20 @@ fn (mut g Gen) gen_instr(val_id int) {
 			if has_impl && prepend_implicit_first_arg && expected_param_types.len > 0 {
 				if implicit_first_arg_id > 0 && implicit_first_arg_id < g.mod.values.len {
 					mut implicit_expr := g.val_str(implicit_first_arg_id)
-					implicit_actual_typ := g.value_type_id(implicit_first_arg_id)
-					implicit_expr = g.coerce_call_arg(implicit_expr, implicit_actual_typ,
-						expected_param_types[0])
+					implicit_actual_typ := g.global_effective_type(implicit_first_arg_id)
+					expected_typ_id := expected_param_types[0]
+					if expected_typ_id > 0 && expected_typ_id < g.mod.type_store.types.len
+						&& implicit_actual_typ > 0 && implicit_actual_typ < g.mod.type_store.types.len {
+						expected := g.mod.type_store.types[expected_typ_id]
+						actual := g.mod.type_store.types[implicit_actual_typ]
+						if expected.kind == .ptr_t && actual.kind != .ptr_t {
+							implicit_expr = g.ref_call_arg_expr(implicit_expr, implicit_actual_typ)
+						} else {
+							implicit_expr = g.coerce_call_arg(implicit_expr, implicit_actual_typ, expected_typ_id)
+						}
+					} else {
+						implicit_expr = g.coerce_call_arg(implicit_expr, implicit_actual_typ, expected_typ_id)
+					}
 					args_str << implicit_expr
 				} else {
 					args_str << g.zero_value_expr(expected_param_types[0])
@@ -652,11 +663,7 @@ fn (mut g Gen) gen_instr(val_id int) {
 				arg_id := instr.operands[i]
 				mut arg_expr := g.val_str(arg_id)
 				if param_idx < expected_param_types.len {
-					actual_typ_id := if arg_id > 0 && arg_id < g.mod.values.len {
-						g.mod.values[arg_id].typ
-					} else {
-						0
-					}
+					actual_typ_id := g.global_effective_type(arg_id)
 					expected_typ_id := expected_param_types[param_idx]
 					if expected_typ_id > 0 && expected_typ_id < g.mod.type_store.types.len
 						&& g.mod.type_store.types[expected_typ_id].kind == .int_t {
@@ -1463,6 +1470,21 @@ fn (g Gen) value_type_id(id int) int {
 		return 0
 	}
 	return g.mod.values[id].typ
+}
+
+// global_effective_type returns the C-declaration type for a value.
+// For globals, the SSA value type may be a pointer (e.g., ptr_t to struct)
+// while the C global is declared as the struct itself. Use the global's
+// declared type to match the actual C representation.
+fn (g Gen) global_effective_type(id int) int {
+	if id <= 0 || id >= g.mod.values.len {
+		return 0
+	}
+	val := g.mod.values[id]
+	if val.kind == .global && val.index >= 0 && val.index < g.mod.globals.len {
+		return g.mod.globals[val.index].typ
+	}
+	return val.typ
 }
 
 fn temp_value_id_from_expr(expr string) ?int {
@@ -2527,6 +2549,12 @@ fn (g Gen) coerce_expr_to_type(expr string, actual_typ_id int, expected_typ_id i
 			return '&(${expr})'
 		}
 		if expected.kind == .ptr_t {
+			if expected.elem_type > 0 && expected.elem_type < g.mod.type_store.types.len {
+				elem := g.mod.type_store.types[expected.elem_type]
+				if elem.kind == .struct_t && g.type_name(expected.elem_type) == g.type_name(actual_typ_id) {
+					return '&(${expr})'
+				}
+			}
 			return g.struct_to_ptr_expr(expr, actual_typ_id, expected_typ_id)
 		}
 		if expected.kind == .int_t {
