@@ -1029,7 +1029,7 @@ fn (mut p Parser) expr(min_bp token.BindingPower) ast.Expr {
 			ctx_start := if soff > 20 { soff - 20 } else { 0 }
 			ctx_end := if soff + 20 < slen { soff + 20 } else { slen }
 			ctx := p.scanner.src[ctx_start..ctx_end]
-			eprintln('DEBUG: scanner offset=${soff} src.len=${slen} insert_semi=${p.scanner.insert_semi}')
+			eprintln('DEBUG: scanner offset=${soff} src.len=${slen}')
 			eprintln('DEBUG: context around error: [${ctx}]')
 			eprintln('DEBUG: p.line=${p.line} p.pos=${p.pos} p.lit=[${p.lit}]')
 			eprintln('DEBUG: file=${p.file.name}')
