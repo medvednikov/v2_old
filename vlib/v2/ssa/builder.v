@@ -11,9 +11,10 @@ import v2.token
 
 pub struct Builder {
 mut:
-	mod       &Module
-	cur_func  int     = -1
-	cur_block BlockID = -1
+	mod            &Module
+	cur_func       int     = -1
+	cur_block      BlockID = -1
+	cur_func_name  string
 
 	// Type checker environment with populated scopes
 	env &types.Environment = unsafe { nil }
@@ -3149,6 +3150,14 @@ fn (b &Builder) lookup_var_type_from_env(name string) ?types.Type {
 			if s := b.env.get_fn_scope(module_name, base_name) {
 				fn_scope = s
 				found_fn_scope = true
+			} else if module_name != b.cur_module {
+				// Method names may use a different module prefix than the
+				// checker's scope key (e.g. strings__Builder__method vs
+				// main__Builder__method). Retry with the current module.
+				if s2 := b.env.get_fn_scope(b.cur_module, base_name) {
+					fn_scope = s2
+					found_fn_scope = true
+				}
 			}
 		}
 		if found_fn_scope {
@@ -5168,6 +5177,8 @@ fn (mut b Builder) generate_array_eq_stub() {
 
 fn (mut b Builder) build_fn(decl ast.FnDecl, fn_id int) {
 	b.cur_func = fn_id
+	b.cur_func_name = decl.name
+	unsafe { C.printf(c'DBG build_fn: %s\n', decl.name.str) }
 	b.vars.clear()
 	b.var_struct_types.clear()
 	b.var_array_sizes.clear()
@@ -5628,11 +5639,18 @@ fn (mut b Builder) stmt_for_in_array(node ast.ForStmt, for_in ast.ForInStmt, key
 }
 
 fn (mut b Builder) stmt(node ast.Stmt) {
-	// println('stmt ${node}')
 	match node {
 		ast.AssignStmt {
 			// x := 10 or x = 10
 			// 1. Calc RHS
+			if node.lhs.len == 1 {
+				lhs0_ := node.lhs[0]
+				if lhs0_ is ast.Ident {
+					if lhs0_.name == 't' {
+						unsafe { C.printf(c'DBG AssignStmt_t: rhs.len=%d op=%d\n', node.rhs.len, int(node.op)) }
+					}
+				}
+			}
 			if node.rhs.len == 0 {
 				println('AssignStmt node.rhs.len == 0')
 				// println(node) // TODO: struct printing not supported in cleanc
@@ -6397,6 +6415,9 @@ fn (mut b Builder) stmt(node ast.Stmt) {
 				}
 				// Register enum value with its integer value
 				const_name := '${node.name}__${field.name}'
+				if field.name == 'key_module' || field.name == 'key_fn' {
+					unsafe { C.printf(c'DBG enum_reg: %s = %d\n', const_name.str, next_value) }
+				}
 				b.enum_values[const_name] = next_value
 				// Also register as global for native backends
 				b.mod.add_global_with_value(const_name, field_type, true, i64(next_value))
@@ -6585,6 +6606,13 @@ fn (mut b Builder) expr(node ast.Expr) ValueID {
 			return b.expr_init(node)
 		}
 		ast.SelectorExpr {
+			if node.rhs.name == 'blue' {
+				lhs_tag := if node.lhs is ast.Ident { 1 } else if node.lhs is ast.EmptyExpr { 2 } else if node.lhs is ast.SelectorExpr { 3 } else { 99 }
+				unsafe { C.printf(c'DBG expr_blue: lhs_tag=%d func=%s\n', lhs_tag, b.cur_func_name.str) }
+				if node.lhs is ast.Ident {
+					unsafe { C.printf(c'DBG expr_blue_ident: lhs_name=%s\n', node.lhs.name.str) }
+				}
+			}
 			// Check if this is an enum value access (EnumName.value)
 			if node.lhs is ast.Ident {
 				enum_name := '${node.lhs.name}__${node.rhs.name}'
@@ -6592,9 +6620,55 @@ fn (mut b Builder) expr(node ast.Expr) ValueID {
 					i64_t := b.mod.type_store.get_int(64)
 					return b.mod.add_value_node(.constant, i64_t, '${enum_val}', 0)
 				}
+				// Try stripping module prefix (e.g., 'token__Token' -> 'Token')
+				lhs_name := node.lhs.name
+				if lhs_name.contains('__') {
+					parts := lhs_name.split('__')
+					short_name := parts[parts.len - 1]
+					enum_name2 := '${short_name}__${node.rhs.name}'
+					if enum_val := b.get_enum_value(enum_name2) {
+						i64_t := b.mod.type_store.get_int(64)
+						return b.mod.add_value_node(.constant, i64_t, '${enum_val}', 0)
+					}
+				}
+			}
+			// Handle module-qualified enum access: module.EnumType.value
+			if node.lhs is ast.SelectorExpr {
+				if node.lhs.lhs is ast.Ident {
+					enum_name := '${node.lhs.rhs.name}__${node.rhs.name}'
+					if enum_val := b.get_enum_value(enum_name) {
+						i64_t := b.mod.type_store.get_int(64)
+						return b.mod.add_value_node(.constant, i64_t, '${enum_val}', 0)
+					}
+				}
+			}
+			// Also handle CastExpr and other wrapper AST nodes for enum access
+			if node.rhs.name == 'key_module' || node.rhs.name == 'key_fn' {
+				// Print the actual LHS type tag for debugging
+				lhs_tag := if node.lhs is ast.Ident {
+					1
+				} else if node.lhs is ast.EmptyExpr {
+					2
+				} else if node.lhs is ast.SelectorExpr {
+					3
+				} else if node.lhs is ast.CastExpr {
+					4
+				} else if node.lhs is ast.CallExpr {
+					5
+				} else if node.lhs is ast.IndexExpr {
+					6
+				} else if node.lhs is ast.BasicLiteral {
+					7
+				} else {
+					99
+				}
+				unsafe { C.printf(c'DBG enum_selector_lhs: rhs=%s lhs_tag=%d\n', node.rhs.name.str, lhs_tag) }
 			}
 			// Check for enum shorthand (.value) - LHS is EmptyExpr
 			if node.lhs is ast.EmptyExpr {
+				if node.rhs.name == 'key_module' || node.rhs.name == 'key_fn' {
+					unsafe { C.printf(c'DBG enum_shorthand: .%s cur_match_type=%s\n', node.rhs.name.str, b.cur_match_type.str) }
+				}
 				if b.cur_match_type != '' {
 					enum_name := '${b.cur_match_type}__${node.rhs.name}'
 					if enum_val := b.get_enum_value(enum_name) {
@@ -6615,10 +6689,17 @@ fn (mut b Builder) expr(node ast.Expr) ValueID {
 						}
 					}
 				}
+				if node.rhs.name == 'key_module' || node.rhs.name == 'key_fn' {
+					unsafe { C.printf(c'DBG enum_shorthand_result: .%s match_count=%d matched_value=%d\n', node.rhs.name.str, match_count, matched_value) }
+				}
 				if match_count == 1 {
 					i64_t := b.mod.type_store.get_int(64)
-					return b.mod.add_value_node(.constant, i64_t, '${matched_value}',
+					val_id := b.mod.add_value_node(.constant, i64_t, '${matched_value}',
 						0)
+					if node.rhs.name == 'key_module' {
+						unsafe { C.printf(c'DBG enum_shorthand_valid: .%s val_id=%d name=%s func=%s\n', node.rhs.name.str, val_id, b.mod.values[val_id].name.str, b.cur_func_name.str) }
+					}
+					return val_id
 				}
 			}
 			return b.expr_selector(node)
@@ -6931,6 +7012,9 @@ fn (mut b Builder) expr_basic_literal(node ast.BasicLiteral) ValueID {
 }
 
 fn (mut b Builder) expr_ident(node ast.Ident) ValueID {
+	if node.name.contains('key_module') {
+		unsafe { C.printf(c'DBG expr_ident: name=%s func=%s\n', node.name.str, b.cur_func_name.str) }
+	}
 	if node.name.starts_with('__type_id_') {
 		type_name := node.name['__type_id_'.len..]
 		if st := b.get_struct_type_id(type_name) {
@@ -9157,19 +9241,33 @@ fn (mut b Builder) expr_string_inter_literal(node ast.StringInterLiteral) ValueI
 					}
 				}
 			}
+			// Also detect string type from the interpolation format set by the
+			// checker (handles constants and non-Ident string expressions).
+			if !is_string_type && inter.format == .string {
+				is_string_type = true
+			}
 
 			if is_string_type {
 				// For strings, extract the .str field (index 0) and use %s format
 				// String struct: { str *char, len int, is_lit int }
 				// We need to get the char pointer (field 0)
-				//
-				// Variable layout: b.addr() -> ptr to slot -> ptr to string struct
-				// So we need to: load(addr) -> ptr to struct, then GEP to field 0
 				var_slot := b.addr(inter.expr)
-				// Load the string pointer from the variable slot
-				string_struct_ptr := b.mod.add_instr(.load, b.cur_block, ptr_t, [
-					var_slot,
-				])
+				mut string_struct_ptr := ValueID(0)
+				if var_slot != 0 && var_slot < b.mod.values.len
+					&& b.mod.values[var_slot].kind == .global {
+					// Global/constant: var_slot IS a Ptr -> string_struct directly
+					// (no extra slot indirection), so use it as the struct pointer
+					string_struct_ptr = var_slot
+				} else if var_slot != 0 {
+					// Local variable: addr -> slot -> ptr to string struct
+					// Load the pointer from the stack slot
+					string_struct_ptr = b.mod.add_instr(.load, b.cur_block, ptr_t, [
+						var_slot,
+					])
+				} else {
+					// Constant or expression not found via addr(): use expr() directly
+					string_struct_ptr = b.expr(inter.expr)
+				}
 				// GEP to get address of .str field (index 0)
 				zero_idx := b.mod.add_value_node(.constant, i64_t, '0', 0)
 				str_field_ptr := b.mod.add_instr(.get_element_ptr, b.cur_block, ptr_t,
@@ -10088,6 +10186,20 @@ fn (mut b Builder) expr_array_init(node ast.ArrayInitExpr) ValueID {
 								candidate = ptr_info.elem_type
 							}
 						}
+					}
+				}
+				// When the declared element type is a struct but the inferred
+				// type is ptr(struct) (e.g. inline_string_init returns
+				// ptr(string)), prefer the declared struct type so the store
+				// copies the full struct instead of just the pointer.
+				if declared_elem_type > 0
+					&& declared_elem_type < b.mod.type_store.types.len
+					&& candidate > 0 && candidate < b.mod.type_store.types.len {
+					decl_info := b.mod.type_store.types[declared_elem_type]
+					cand_info := b.mod.type_store.types[candidate]
+					if decl_info.kind == .struct_t && cand_info.kind == .ptr_t
+						&& cand_info.elem_type == declared_elem_type {
+						candidate = declared_elem_type
 					}
 				}
 				if candidate > 0 {

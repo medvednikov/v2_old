@@ -66,9 +66,11 @@ pub fn (mut p Parser) parse_file(filename string, mut file_set token.FileSet) as
 	mut sw := time.new_stopwatch()
 	start_no_time:
 	src := os.read_file(filename) or { p.error('error reading ${filename}') }
+	unsafe { C.printf(c'DBG parse_file: %s src.len=%d\n', filename.str, src.len) }
 	p.init(filename, src, mut file_set)
 	// start
 	p.next()
+	unsafe { C.printf(c'DBG parse_file: first tok=%d lit=%s\n', int(p.tok), p.lit.str) }
 	mut top_stmts := []ast.Stmt{}
 	// mut decls := []ast.Decl{}
 	mut imports := []ast.ImportStmt{}
@@ -76,7 +78,9 @@ pub fn (mut p Parser) parse_file(filename string, mut file_set token.FileSet) as
 	// file level attributes
 	// or we are missing a stmt which supports attributes in this match
 	mut attributes := []ast.Attribute{}
+	unsafe { C.printf(c'DBG line81: tok=%d\n', int(p.tok)) }
 	if p.tok in [.attribute, .lsbr] {
+		unsafe { C.printf(c'DBG INSIDE attribute branch! tok=%d\n', int(p.tok)) }
 		attribute_stmt := p.attribute_stmt()
 		top_stmts << attribute_stmt
 		match attribute_stmt {
@@ -97,7 +101,8 @@ pub fn (mut p Parser) parse_file(filename string, mut file_set token.FileSet) as
 	}
 	// TODO: script mode support?
 	// I really hope it gets dropped.
-	if p.tok == .key_module {
+	unsafe { C.printf(c'DBG line102: tok=%d\n', int(p.tok)) }
+	if int(p.tok) == 51 {
 		p.next()
 		module_stmt := ast.ModuleStmt{
 			name: p.expect_name()
@@ -2641,6 +2646,7 @@ fn (mut p Parser) current_position() token.Position {
 }
 
 fn (mut p Parser) error_expected(exp token.Token, got token.Token) {
+	unsafe { C.printf(c'DBG error_expected: exp=%d got=%d lit=%s file=%s line=%d\n', int(exp), int(got), p.lit.str, p.file.name.str, p.line) }
 	p.error('unexpected token. expecting `${exp}`, got `${got}`')
 }
 
