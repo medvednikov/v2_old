@@ -22,8 +22,6 @@ fn (mut b Builder) parse_files(files []string) []ast.File {
 			ast_files << parser_reused.parse_files(b.core_cached_parse_paths(), mut b.file_set)
 		} else {
 			for module_path in core_cached_module_paths {
-				eprintln('module: "${module_path}"')
-				C.fflush(C.stderr)
 				vlib_path := b.pref.get_vlib_module_path(module_path)
 				v_files := get_v_files_from_dir(vlib_path)
 				ast_files << parser_reused.parse_files(v_files, mut

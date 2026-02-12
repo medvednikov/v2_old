@@ -66,8 +66,6 @@ pub fn (mut p Parser) parse_file(filename string, mut file_set token.FileSet) as
 	mut sw := time.new_stopwatch()
 	start_no_time:
 	src := os.read_file(filename) or { p.error('error reading ${filename}') }
-	eprintln(filename)
-	C.fflush(C.stderr)
 	p.init(filename, src, mut file_set)
 	// start
 	p.next()
@@ -1025,6 +1023,16 @@ fn (mut p Parser) expr(min_bp token.BindingPower) ast.Expr {
 					expr: p.expr(.highest)
 				})
 			} else {
+				// DEBUG: print scanner state before error
+				println('DEBUG expr error: tok=${int(p.tok)} lit=${p.lit} pos=${p.pos}')
+				println('DEBUG file=${p.file.name} line=${p.line}')
+				println('DEBUG scanner offset=${p.scanner.offset} src_len=${p.scanner.src.len}')
+				if p.scanner.offset > 5 && p.scanner.offset < p.scanner.src.len {
+					println('DEBUG src around offset:')
+					start := if p.scanner.offset > 40 { p.scanner.offset - 40 } else { 0 }
+					end := if p.scanner.offset + 40 < p.scanner.src.len { p.scanner.offset + 40 } else { p.scanner.src.len }
+					println(p.scanner.src[start..end])
+				}
 				p.error('expr: unexpected token `${p.tok}`')
 			}
 		}
@@ -2657,8 +2665,6 @@ fn (mut p Parser) warn(msg string) {
 
 @[noreturn]
 fn (mut p Parser) error(msg string) {
-	eprintln('DEBUG parser error: tok=${int(p.tok)} line=${p.line} pos=${p.pos}')
-	eprintln('DEBUG scanner offset=${p.scanner.offset} src_len=${p.scanner.src.len}')
 	p.error_with_position(msg, p.current_position())
 	// p.error_with_position(msg, p.file.position(p.pos))
 }

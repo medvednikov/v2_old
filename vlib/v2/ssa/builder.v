@@ -6966,8 +6966,9 @@ fn (mut b Builder) expr_basic_literal(node ast.BasicLiteral) ValueID {
 	} else if node.kind == .char {
 		// Character literal - u8/i8
 		i8_t := b.mod.type_store.get_int(8)
-		// Extract char value (strip quotes if present)
-		char_val := node.value.trim("'`")
+		// The scanner already strips backtick delimiters, so node.value
+		// contains the raw character content (e.g., "a", "\\n", "'").
+		char_val := node.value
 		mut val_int := 0
 		if char_val.len > 0 {
 			// Handle escape sequences
