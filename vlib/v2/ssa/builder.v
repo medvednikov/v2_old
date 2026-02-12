@@ -3348,6 +3348,28 @@ fn (mut b Builder) type_to_ssa(t types.Type) TypeID {
 	}
 }
 
+// primitive_name_to_ssa_type maps a primitive type name string to its SSA TypeID.
+fn (mut b Builder) primitive_name_to_ssa_type(name string) TypeID {
+	return match name {
+		'bool' { b.mod.type_store.get_int(8) }
+		'u8', 'byte' { b.mod.type_store.get_int(8) }
+		'i8' { b.mod.type_store.get_int(8) }
+		'u16' { b.mod.type_store.get_int(16) }
+		'i16' { b.mod.type_store.get_int(16) }
+		'u32' { b.mod.type_store.get_int(32) }
+		'i32' { b.mod.type_store.get_int(32) }
+		'int' { b.mod.type_store.get_int(64) }
+		'u64' { b.mod.type_store.get_int(64) }
+		'i64' { b.mod.type_store.get_int(64) }
+		'usize', 'isize' { b.mod.type_store.get_int(64) }
+		'f32' { b.mod.type_store.get_float(32) }
+		'f64' { b.mod.type_store.get_float(64) }
+		'rune' { b.mod.type_store.get_int(32) }
+		'char' { b.mod.type_store.get_int(8) }
+		else { TypeID(0) }
+	}
+}
+
 // ast_type_to_ssa converts an AST type expression to an SSA TypeID.
 // This is used when we have type annotations in declarations.
 fn (mut b Builder) ast_type_to_ssa(typ ast.Expr) TypeID {
@@ -6124,9 +6146,25 @@ fn (mut b Builder) stmt(node ast.Stmt) {
 					} else if b.is_sum_type_id(declared_ret_type) && ret_val > 0
 						&& ret_val < b.mod.values.len
 						&& b.mod.values[ret_val].typ != declared_ret_type {
-						if sum_name := b.struct_name_from_type_id(declared_ret_type) {
-							ret_val = b.wrap_sumtype_value(sum_name, declared_ret_type,
-								ret_val)
+						// Check if ret_val is a pointer to the sumtype struct (e.g., from
+						// InitExpr alloca). If so, load the struct from the pointer instead
+						// of re-wrapping — the transformer already built the sumtype value.
+						ret_val_type := b.mod.values[ret_val].typ
+						mut loaded_from_ptr := false
+						if ret_val_type > 0 && ret_val_type < b.mod.type_store.types.len {
+							ret_val_info := b.mod.type_store.types[ret_val_type]
+							if ret_val_info.kind == .ptr_t
+								&& ret_val_info.elem_type == declared_ret_type {
+								ret_val = b.mod.add_instr(.load, b.cur_block,
+									declared_ret_type, [ret_val])
+								loaded_from_ptr = true
+							}
+						}
+						if !loaded_from_ptr {
+							if sum_name := b.struct_name_from_type_id(declared_ret_type) {
+								ret_val = b.wrap_sumtype_value(sum_name, declared_ret_type,
+									ret_val)
+							}
 						}
 					}
 				}
@@ -7443,6 +7481,33 @@ fn (mut b Builder) expr_infix(node ast.InfixExpr) ValueID {
 
 	if node.op in [.key_is, .not_is] {
 		return b.expr_infix_is_check(node, bool_t)
+	}
+
+	// Handle `x in [a, b, c]` and `x !in [a, b, c]` with array literals:
+	// Inline as `x == a || x == b || x == c` (or negated for !in).
+	if node.op in [.key_in, .not_in] {
+		if node.rhs is ast.ArrayInitExpr {
+			arr := node.rhs as ast.ArrayInitExpr
+			if arr.exprs.len == 0 {
+				val := if node.op == .not_in { '1' } else { '0' }
+				return b.mod.add_value_node(.constant, bool_t, val, 0)
+			}
+			left_val := b.expr(node.lhs)
+			mut result := b.mod.add_instr(.eq, b.cur_block, bool_t, [left_val,
+				b.expr(arr.exprs[0])])
+			for i := 1; i < arr.exprs.len; i++ {
+				eq_check := b.mod.add_instr(.eq, b.cur_block, bool_t, [left_val,
+					b.expr(arr.exprs[i])])
+				result = b.mod.add_instr(.or_, b.cur_block, bool_t, [result, eq_check])
+			}
+			if node.op == .not_in {
+				one := b.mod.add_value_node(.constant, bool_t, '1', 0)
+				return b.mod.add_instr(.xor, b.cur_block, bool_t, [result, one])
+			}
+			return result
+		}
+		// For non-array-literal RHS (e.g. runtime arrays), fall through to
+		// the transformer-generated contains() call handling.
 	}
 
 	// Handle logical operators with proper short-circuit control flow.
@@ -9363,9 +9428,19 @@ fn (mut b Builder) expr_call_or_cast(node ast.CallOrCastExpr) ValueID {
 			}
 		}
 		// Check if this is a type alias cast: Builder([]u8{...})
-		if map_has_key_string(b.type_alias_bases, cast_name)
-			|| b.get_struct_type_id(cast_name) != none {
-			// Type cast to a struct/alias type - just evaluate the expression
+		if base_type_name := b.type_alias_bases[cast_name] {
+			val := b.expr(node.expr)
+			// Coerce to the alias base type so sumtype_tag_for_value can match
+			// (e.g., EmptyExpr(0) → u8 value, not i64, so Expr wrapping finds correct tag)
+			target_t := b.primitive_name_to_ssa_type(base_type_name)
+			if target_t > 0 && val > 0 && val < b.mod.values.len
+				&& b.mod.values[val].typ != target_t {
+				return b.coerce_value_to_type(val, target_t)
+			}
+			return val
+		}
+		if b.get_struct_type_id(cast_name) != none {
+			// Type cast to a struct type - just evaluate the expression
 			return b.expr(node.expr)
 		}
 		// Check if this is an enum cast: StrIntpType(1)

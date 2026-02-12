@@ -1116,7 +1116,7 @@ fn (mut g Gen) gen_instr(val_id int) {
 				if result_typ.kind != .void_t {
 					// For indirect returns (large structs), result is already at x8 location
 					// For small structs (≤ 16 bytes), values are in x0, x1
-					if result_typ.kind == .struct_t && result_typ.fields.len > 1 {
+						if result_typ.kind == .struct_t && result_typ.fields.len > 1 {
 						if !is_indirect_return {
 							// Small struct: store return registers into the tuple's stack location
 							result_offset := g.stack_map[val_id]
@@ -1236,6 +1236,7 @@ fn (mut g Gen) gen_instr(val_id int) {
 				fn_ret_type := g.cur_func_ret_type
 				fn_ret_typ := g.mod.type_store.types[fn_ret_type]
 				fn_ret_size := g.type_size(fn_ret_type)
+
 
 				// Check if we're returning a pointer but the function expects a struct
 				// This happens when returning local struct variables (expr_init returns pointers)
@@ -1528,12 +1529,19 @@ fn (mut g Gen) gen_instr(val_id int) {
 			tuple_val := g.mod.values[tuple_id]
 			mut tuple_is_large_agg := false
 			mut field_byte_off := idx * 8
+			mut field_elem_size := 8
 			if tuple_val.typ > 0 && tuple_val.typ < g.mod.type_store.types.len {
 				tuple_typ := g.mod.type_store.types[tuple_val.typ]
 				tuple_is_large_agg = g.type_size(tuple_val.typ) > 16
 					&& tuple_typ.kind in [.struct_t, .array_t]
 				if tuple_typ.kind == .struct_t && idx >= 0 {
 					field_byte_off = g.struct_field_offset_bytes(tuple_val.typ, idx)
+					if idx < tuple_typ.fields.len {
+						field_elem_size = g.type_size(tuple_typ.fields[idx])
+						if field_elem_size <= 0 {
+							field_elem_size = 8
+						}
+					}
 				}
 			}
 
@@ -1543,6 +1551,17 @@ fn (mut g Gen) gen_instr(val_id int) {
 					&& g.large_aggregate_stack_value_is_pointer(tuple_id) {
 					g.emit_ldr_reg_offset(9, 29, tuple_offset)
 					g.emit_ldr_reg_offset(8, 9, field_byte_off)
+				} else if field_elem_size in [1, 2, 4] {
+					// Use sized load to avoid reading adjacent packed fields
+					// (e.g., extracting u32 from a (u32, u32) tuple).
+					field_offset := tuple_offset + field_byte_off
+					g.emit_add_fp_imm(9, field_offset)
+					match field_elem_size {
+						1 { g.emit(asm_ldr_b(Reg(8), Reg(9))) }
+						2 { g.emit(asm_ldr_h(Reg(8), Reg(9))) }
+						4 { g.emit(asm_ldr_w(Reg(8), Reg(9))) }
+						else {}
+					}
 				} else {
 					field_offset := tuple_offset + field_byte_off
 					g.emit_ldr_reg_offset(8, 29, field_offset)
@@ -1558,10 +1577,20 @@ fn (mut g Gen) gen_instr(val_id int) {
 					if reg != 8 {
 						g.emit_mov_reg(8, reg)
 					}
+					// Mask to field width for sub-8-byte fields packed in register.
+					if field_elem_size in [1, 2, 4] {
+						g.emit(asm_ubfx_lower(Reg(8), Reg(8), u32(field_elem_size * 8)))
+					}
 					g.store_reg_to_val(8, val_id)
 				} else {
-					// Higher indices not available from a single register
+					// Higher indices packed in same register — shift then mask.
 					g.load_val_to_reg(8, tuple_id)
+					if field_byte_off > 0 && field_byte_off < 8 {
+						g.emit(asm_lsr_imm(Reg(8), Reg(8), u32(field_byte_off * 8)))
+					}
+					if field_elem_size in [1, 2, 4] {
+						g.emit(asm_ubfx_lower(Reg(8), Reg(8), u32(field_elem_size * 8)))
+					}
 					g.store_reg_to_val(8, val_id)
 				}
 			} else {
@@ -2303,6 +2332,10 @@ fn (g Gen) mem_access_size_bytes(val_typ_id ssa.TypeID, ptr_val_id int) int {
 		return g.ptr_elem_size_bytes(ptr_val_id)
 	}
 	val_typ := g.mod.type_store.types[val_typ_id]
+	// The pointer element type indicates the actual memory width. When the
+	// value was promoted to a wider register type (e.g., i64 for a u8 store),
+	// the pointer element size takes precedence.
+	ptr_elem_size := g.ptr_elem_size_bytes(ptr_val_id)
 	match val_typ.kind {
 		.ptr_t, .func_t {
 			return 8
@@ -2310,12 +2343,15 @@ fn (g Gen) mem_access_size_bytes(val_typ_id ssa.TypeID, ptr_val_id int) int {
 		.int_t, .float_t {
 			val_size := g.type_size(val_typ_id)
 			if val_size in [1, 2, 4, 8] {
+				if ptr_elem_size in [1, 2, 4] && ptr_elem_size < val_size {
+					return ptr_elem_size
+				}
 				return val_size
 			}
 		}
 		else {}
 	}
-	return g.ptr_elem_size_bytes(ptr_val_id)
+	return ptr_elem_size
 }
 
 // Calculate the size of a type in bytes

@@ -9057,6 +9057,18 @@ fn (t &Transformer) infer_variant_type(value ast.Expr, variants []string) string
 			''
 		}
 		if fn_name != '' {
+			// Check if fn_name is directly a variant name (type alias cast
+			// like EmptyExpr(0) where EmptyExpr is a variant of the sumtype)
+			if fn_name in variants {
+				return fn_name
+			}
+			// Also check with module prefix (variants may be qualified like ast__EmptyExpr)
+			for v in variants {
+				v_short := if v.contains('__') { v.all_after_last('__') } else { v }
+				if v_short == fn_name {
+					return v
+				}
+			}
 			if ret_type_obj := t.get_fn_return_type(fn_name) {
 				ret_type := ret_type_obj.name()
 				if ret_type in variants {
@@ -9273,6 +9285,53 @@ fn (mut t Transformer) transform_infix_expr(expr ast.InfixExpr) ast.Expr {
 					}
 				}
 				return exists_call
+			}
+		}
+		// For inline array literals, expand to a chain of equality checks
+		// instead of a contains() call — simpler and works for all backends.
+		if expr.rhs is ast.ArrayInitExpr {
+			arr := expr.rhs as ast.ArrayInitExpr
+			if arr.exprs.len > 0 {
+				lhs_trans := t.transform_expr(expr.lhs)
+				// Get enum type from LHS for resolving shorthand in array elements
+				enum_type := t.get_enum_type_name(expr.lhs)
+				// Build: lhs == arr[0] || lhs == arr[1] || ...
+				mut chain := ast.Expr(ast.InfixExpr{
+					op:  .eq
+					lhs: lhs_trans
+					rhs: if enum_type != '' {
+						t.resolve_enum_shorthand(t.transform_expr(arr.exprs[0]), enum_type)
+					} else {
+						t.transform_expr(arr.exprs[0])
+					}
+					pos: expr.pos
+				})
+				for i := 1; i < arr.exprs.len; i++ {
+					elem := if enum_type != '' {
+						t.resolve_enum_shorthand(t.transform_expr(arr.exprs[i]), enum_type)
+					} else {
+						t.transform_expr(arr.exprs[i])
+					}
+					chain = ast.InfixExpr{
+						op:  .logical_or
+						lhs: chain
+						rhs: ast.InfixExpr{
+							op:  .eq
+							lhs: lhs_trans
+							rhs: elem
+							pos: expr.pos
+						}
+						pos: expr.pos
+					}
+				}
+				if expr.op == .not_in {
+					return ast.PrefixExpr{
+						op:   .not
+						expr: chain
+						pos:  expr.pos
+					}
+				}
+				return chain
 			}
 		}
 		// Array membership: elem in arr -> Array_T_contains(arr, elem)

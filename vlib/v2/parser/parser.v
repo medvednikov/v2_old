@@ -66,6 +66,8 @@ pub fn (mut p Parser) parse_file(filename string, mut file_set token.FileSet) as
 	mut sw := time.new_stopwatch()
 	start_no_time:
 	src := os.read_file(filename) or { p.error('error reading ${filename}') }
+	eprintln(filename)
+	C.fflush(C.stderr)
 	p.init(filename, src, mut file_set)
 	// start
 	p.next()
@@ -2655,6 +2657,8 @@ fn (mut p Parser) warn(msg string) {
 
 @[noreturn]
 fn (mut p Parser) error(msg string) {
+	eprintln('DEBUG parser error: tok=${int(p.tok)} line=${p.line} pos=${p.pos}')
+	eprintln('DEBUG scanner offset=${p.scanner.offset} src_len=${p.scanner.src.len}')
 	p.error_with_position(msg, p.current_position())
 	// p.error_with_position(msg, p.file.position(p.pos))
 }
