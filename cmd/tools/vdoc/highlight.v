@@ -8,8 +8,7 @@ import v.token
 import v.pref
 
 const highlight_builtin_types = ['bool', 'string', 'i8', 'i16', 'int', 'i64', 'i128', 'isize',
-	'u8', 'u16', 'u32', 'u64', 'usize', 'u128', 'rune', 'f32', 'f64', 'byteptr', 'voidptr',
-	'any']
+	'u8', 'u16', 'u32', 'u64', 'usize', 'u128', 'rune', 'f32', 'f64', 'byteptr', 'voidptr', 'any']
 
 fn color_highlight(code string, tb &ast.Table) string {
 	highlight_code := fn (tok token.Token, typ HighlightTokenTyp) string {
